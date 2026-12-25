@@ -55,6 +55,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "thermal_guard_enabled": False,
     "guard_dynamic_fan": True,
     "guard_use_acpi_temp": True,
+    "guard_independent_cpu_freq": True,
+    "guard_independent_gpu_clock": True,
     "guard_boost_cpu_temp": 88,
     "guard_boost_gpu_temp": 82,
     "guard_boost_acpi_temp": 95,
@@ -66,6 +68,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "guard_stepdown_hold_sec": 6,
     "guard_recover_hold_sec": 20,
     "guard_emergency_turbo_clamp": True,
+    "cpu_freq_cap_mhz": 0,
+    "cpu_boost_mode": 2,
+    "gpu_clock_cap_mhz": 0,
 }
 
 
@@ -112,6 +117,8 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     cfg["thermal_guard_enabled"] = bool(cfg.get("thermal_guard_enabled", False))
     cfg["guard_dynamic_fan"] = bool(cfg.get("guard_dynamic_fan", True))
     cfg["guard_use_acpi_temp"] = bool(cfg.get("guard_use_acpi_temp", True))
+    cfg["guard_independent_cpu_freq"] = bool(cfg.get("guard_independent_cpu_freq", True))
+    cfg["guard_independent_gpu_clock"] = bool(cfg.get("guard_independent_gpu_clock", True))
     cfg["guard_boost_cpu_temp"] = _clamp_int(cfg.get("guard_boost_cpu_temp"), 70, 96, 88)
     cfg["guard_boost_gpu_temp"] = _clamp_int(cfg.get("guard_boost_gpu_temp"), 65, 90, 82)
     cfg["guard_boost_acpi_temp"] = _clamp_int(cfg.get("guard_boost_acpi_temp"), 80, 102, 95)
@@ -133,6 +140,11 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     cfg["guard_stepdown_hold_sec"] = _clamp_int(cfg.get("guard_stepdown_hold_sec"), 2, 30, 6)
     cfg["guard_recover_hold_sec"] = _clamp_int(cfg.get("guard_recover_hold_sec"), 8, 120, 20)
     cfg["guard_emergency_turbo_clamp"] = bool(cfg.get("guard_emergency_turbo_clamp", True))
+    raw_cpu_mhz = _clamp_int(cfg.get("cpu_freq_cap_mhz"), 0, 6000, 0)
+    cfg["cpu_freq_cap_mhz"] = 0 if raw_cpu_mhz == 0 else max(1500, raw_cpu_mhz)
+    cfg["cpu_boost_mode"] = _clamp_int(cfg.get("cpu_boost_mode"), 0, 5, 2)
+    raw_gpu_mhz = _clamp_int(cfg.get("gpu_clock_cap_mhz"), 0, 3200, 0)
+    cfg["gpu_clock_cap_mhz"] = 0 if raw_gpu_mhz == 0 else max(900, raw_gpu_mhz)
     return cfg
 
 

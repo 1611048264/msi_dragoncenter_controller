@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import config
+import hw_tuning
 import msi_ec
 import power_watch
 import thermal_guard
@@ -333,8 +334,68 @@ class TestAppDemoIntegration(unittest.TestCase):
             app.guard_enabled_var.set(False)
             app._on_toggle_guard()
             self.assertFalse(app.thermal_guard.settings.enabled)
+
+            # Test independent CPU / GPU fine controls
+            app._apply_cpu_freq_cap(4200)
+            app._on_cpu_boost_mode(hw_tuning.CPU_BOOST_MODES[4])
+            app._apply_gpu_clock_cap(1950)
+            deadline = time.monotonic() + 2.0
+            while (
+                app.cpu_ctrl.current_freq_cap_mhz != 4200
+                or app.cpu_ctrl.current_boost_mode != 4
+                or app.gpu_ctrl.locked_max_mhz != 1950
+            ) and time.monotonic() < deadline:
+                app.update()
+                time.sleep(0.03)
+            self.assertEqual(app.cpu_ctrl.current_freq_cap_mhz, 4200)
+            self.assertEqual(app.cpu_ctrl.current_boost_mode, 4)
+            self.assertEqual(app.gpu_ctrl.locked_max_mhz, 1950)
         finally:
             app._shutdown()
+
+
+class TestHwTuning(unittest.TestCase):
+    def test_cpu_controller_demo_and_guard_restore(self) -> None:
+        cpu = hw_tuning.CpuPowerController(demo=True)
+        self.assertTrue(cpu.set_freq_cap(4400, by_guard=False))
+        self.assertEqual(cpu.current_freq_cap_mhz, 4400)
+        # Guard temporarily lowers further to 3400 and clamps throttle
+        self.assertTrue(cpu.set_freq_cap(3400, by_guard=True))
+        self.assertTrue(cpu.set_throttle_clamp(True, cap_percent=99))
+        self.assertEqual(cpu.current_freq_cap_mhz, 3400)
+        self.assertTrue(cpu.is_throttle_clamped)
+        # Restoring guard overrides returns cleanly to user's 4400 MHz and 100%
+        cpu.restore_guard_overrides()
+        self.assertEqual(cpu.current_freq_cap_mhz, 4400)
+        self.assertFalse(cpu.is_throttle_clamped)
+
+    def test_cpu_controller_native_powrprof_readonly(self) -> None:
+        cpu = hw_tuning.CpuPowerController(demo=False)
+        self.assertTrue(cpu.available)
+        st = cpu.read_state()
+        self.assertGreaterEqual(st.throttle_max_pct, 1)
+        self.assertLessEqual(st.throttle_max_pct, 100)
+        self.assertGreaterEqual(st.freq_cap_mhz, 0)
+
+    def test_gpu_controller_demo_optimus_safe_and_restore(self) -> None:
+        gpu = hw_tuning.GpuClockController(demo=True)
+        self.assertTrue(gpu.available)
+        # Optimus-safe: ec_gpu_temp == 0 returns None without waking dGPU
+        self.assertIsNone(gpu.get_telemetry(ec_gpu_temp=0))
+        tele = gpu.get_telemetry(ec_gpu_temp=72)
+        self.assertIsNotNone(tele)
+        assert tele is not None
+        self.assertGreater(tele.power_w, 0.0)
+
+        ok, _ = gpu.set_clock_cap(2100, by_guard=False)
+        self.assertTrue(ok)
+        self.assertEqual(gpu.locked_max_mhz, 2100)
+        ok, _ = gpu.set_clock_cap(1600, by_guard=True)
+        self.assertTrue(ok)
+        self.assertEqual(gpu.locked_max_mhz, 1600)
+        gpu.restore_guard_overrides()
+        self.assertEqual(gpu.locked_max_mhz, 2100)
+        gpu.close()
 
 
 class TestThermalGuard(unittest.TestCase):
@@ -410,7 +471,7 @@ class TestThermalGuard(unittest.TestCase):
         self.assertIs(d0.set_cooler_boost, True)
         self.assertIsNone(d0.set_scenario)
 
-        # t=2.2s with boost already on and ACPI still 99.5°C -> jumps 2 tiers extreme -> balanced!
+        # t=2.2s with boost already on and ACPI still 99.5°C -> jumps 2 tiers extreme -> balanced AND trims CPU MHz!
         d1 = guard.evaluate(
             self._st(cpu=89, scenario="extreme", boost=True),
             base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
@@ -419,12 +480,129 @@ class TestThermalGuard(unittest.TestCase):
             now=102.2,
         )
         self.assertEqual(d1.set_scenario, "balanced")
+        self.assertEqual(d1.set_cpu_freq_mhz, 4200)
         self.assertTrue(guard.downshifted)
         self.assertEqual(guard.desired_scenario, "extreme")
+
+    def test_independent_cpu_only_stepping_leaves_gpu_and_shift_untouched(self) -> None:
+        settings = thermal_guard.GuardSettings(
+            enabled=True,
+            independent_cpu_freq=True,
+            independent_gpu_clock=True,
+            boost_cpu_temp=88,
+            stepdown_cpu_temp=91,
+            emergency_cpu_temp=95,
+            stepdown_hold_sec=5,
+            recover_hold_sec=12,
+        )
+        guard = thermal_guard.ThermalGuard(settings)
+        guard.notify_user_cpu_freq(0)
+
+        # CPU 92°C (sustained), GPU cool at 60°C
+        d0 = guard.evaluate(
+            self._st(cpu=92, gpu=60, scenario="extreme", boost=False),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=10.0,
+        )
+        self.assertIs(d0.set_cooler_boost, True)
+
+        # Step 1: only CPU MHz steps down to 4600; GPU and EC Shift stay untouched!
+        d1 = guard.evaluate(
+            self._st(cpu=92, gpu=60, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=15.5,
+        )
+        self.assertEqual(d1.set_cpu_freq_mhz, 4600)
+        self.assertIsNone(d1.set_gpu_clock_mhz)
+        self.assertIsNone(d1.set_scenario)
+        self.assertEqual(d1.state, "stepping")
+
+        # Step 2: CPU steps down to 4200; still no GPU/Shift disturbance!
+        d2 = guard.evaluate(
+            self._st(cpu=92, gpu=60, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=21.0,
+        )
+        self.assertEqual(d2.set_cpu_freq_mhz, 4200)
+        self.assertIsNone(d2.set_scenario)
+
+        # CPU cools to 75°C -> recovers 4200 -> 4600 -> 0 (unlimited)
+        guard.evaluate(
+            self._st(cpu=75, gpu=55, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=25.0,
+        )
+        d_rec1 = guard.evaluate(
+            self._st(cpu=75, gpu=55, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=38.0,
+        )
+        self.assertEqual(d_rec1.set_cpu_freq_mhz, 4600)
+        d_rec2 = guard.evaluate(
+            self._st(cpu=75, gpu=55, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=51.0,
+        )
+        self.assertEqual(d_rec2.set_cpu_freq_mhz, 0)
+        self.assertFalse(guard.cpu_freq_stepped)
+
+    def test_independent_gpu_only_stepping_leaves_cpu_and_shift_untouched(self) -> None:
+        settings = thermal_guard.GuardSettings(
+            enabled=True,
+            independent_cpu_freq=True,
+            independent_gpu_clock=True,
+            boost_gpu_temp=82,
+            stepdown_gpu_temp=85,
+            stepdown_hold_sec=5,
+            recover_hold_sec=12,
+        )
+        guard = thermal_guard.ThermalGuard(settings)
+        guard.notify_user_gpu_clock(2100)  # user already manually capped at 2100 MHz
+
+        guard.evaluate(
+            self._st(cpu=64, gpu=86, scenario="extreme", boost=False),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=10.0,
+        )
+        d1 = guard.evaluate(
+            self._st(cpu=64, gpu=86, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=15.5,
+        )
+        # Next lower step strictly below user's 2100 MHz is 2000 MHz; CPU & Shift untouched
+        self.assertEqual(d1.set_gpu_clock_mhz, 2000)
+        self.assertIsNone(d1.set_cpu_freq_mhz)
+        self.assertIsNone(d1.set_scenario)
+
+        # Cools down -> recovers back to user's 2100 MHz (not 0!)
+        guard.evaluate(
+            self._st(cpu=58, gpu=70, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=20.0,
+        )
+        d_rec = guard.evaluate(
+            self._st(cpu=58, gpu=70, scenario="extreme", boost=True),
+            base_cpu_curve=msi_ec.DEFAULT_CPU_CURVE,
+            base_gpu_curve=msi_ec.DEFAULT_GPU_CURVE,
+            now=33.0,
+        )
+        self.assertEqual(d_rec.set_gpu_clock_mhz, 2100)
+        self.assertFalse(guard.gpu_clock_stepped)
 
     def test_full_progressive_downshift_turbo_clamp_and_recovery(self) -> None:
         settings = thermal_guard.GuardSettings(
             enabled=True,
+            independent_cpu_freq=False,
+            independent_gpu_clock=False,
             boost_cpu_temp=88,
             stepdown_cpu_temp=91,
             emergency_cpu_temp=94,
@@ -494,14 +672,22 @@ class TestThermalGuard(unittest.TestCase):
         guard.guard_forced_boost = True
         guard.turbo_clamped = True
         guard.dynamic_curve_active = True
+        guard.user_cpu_freq_mhz = 4400
+        guard.active_cpu_freq_mhz = 3400
+        guard.user_gpu_clock_mhz = 0
+        guard.active_gpu_clock_mhz = 1800
 
         dec = guard.reset_for_disable()
         self.assertEqual(dec.set_scenario, "extreme")
         self.assertIs(dec.set_cooler_boost, False)
         self.assertIs(dec.set_turbo_clamp, False)
+        self.assertEqual(dec.set_cpu_freq_mhz, 4400)
+        self.assertEqual(dec.set_gpu_clock_mhz, 0)
         self.assertTrue(dec.restore_user_curves)
         self.assertFalse(guard.downshifted)
         self.assertFalse(guard.turbo_clamped)
+        self.assertFalse(guard.cpu_freq_stepped)
+        self.assertFalse(guard.gpu_clock_stepped)
 
 
 if __name__ == "__main__":

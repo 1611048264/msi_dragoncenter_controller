@@ -22,6 +22,14 @@ from config import (
     save_config,
     sync_config_from_status,
 )
+from hw_tuning import (
+    CPU_BOOST_MODES,
+    CPU_FREQ_PRESETS_MHZ,
+    GPU_FREQ_PRESETS_MHZ,
+    CpuPowerController,
+    GpuClockController,
+    GpuTelemetry,
+)
 from msi_ec import (
     DEFAULT_CPU_CURVE,
     DEFAULT_CPU_TEMPS,
@@ -46,7 +54,6 @@ from thermal_guard import (
     GuardSettings,
     ThermalDecision,
     ThermalGuard,
-    WindowsCpuBoostLimiter,
 )
 from win_utils import (
     SingleInstanceLock,
@@ -81,6 +88,10 @@ FONT_MONO = ("Consolas", 8)
 MAX_LOG_LINES = 500
 SCENARIO_KEYS = list(SCENARIOS.keys())
 SCENARIO_LABEL_TO_KEY = {str(SCENARIOS[k]["label"]): k for k in SCENARIO_KEYS}
+BOOST_MODE_LABELS = [CPU_BOOST_MODES[k] for k in (2, 4, 3, 1, 0)]
+BOOST_LABEL_TO_MODE = {v: k for k, v in CPU_BOOST_MODES.items()}
+CPU_FREQ_LABELS = ["无限制" if m == 0 else f"{m} MHz" for m in CPU_FREQ_PRESETS_MHZ]
+GPU_FREQ_LABELS = ["无限制" if m == 0 else f"{m} MHz" for m in GPU_FREQ_PRESETS_MHZ]
 
 
 def enable_dpi_awareness() -> None:
@@ -138,7 +149,7 @@ class FanCurveCard(tk.Frame):
 
         self.canvas = tk.Canvas(
             self,
-            height=54,
+            height=46,
             bg="#121620",
             highlightthickness=1,
             highlightbackground="#262e40",
@@ -165,7 +176,7 @@ class FanCurveCard(tk.Frame):
                 orient="vertical",
                 variable=v,
                 showvalue=False,
-                length=82,
+                length=72,
                 width=12,
                 sliderlength=13,
                 bg=CARD_ALT,
@@ -351,12 +362,16 @@ class ThermalGuardDialog(tk.Toplevel):
         sw_box.pack(fill="x", padx=12, pady=4)
         self.dyn_var = tk.BooleanVar(value=bool(cfg.get("guard_dynamic_fan", True)))
         self.acpi_var = tk.BooleanVar(value=bool(cfg.get("guard_use_acpi_temp", True)))
+        self.ind_cpu_var = tk.BooleanVar(value=bool(cfg.get("guard_independent_cpu_freq", True)))
+        self.ind_gpu_var = tk.BooleanVar(value=bool(cfg.get("guard_independent_gpu_clock", True)))
         self.turbo_var = tk.BooleanVar(value=bool(cfg.get("guard_emergency_turbo_clamp", True)))
 
         for var, text in (
             (self.dyn_var, "Tier 1 · 动态细腻调速 + 升温斜率预判（突破 6 档粗步长，保留硬件安全底线）"),
             (self.acpi_var, "双源测温 · 联合读取 Windows ACPI 热区温度（提前感知芯片核心冲顶）"),
-            (self.turbo_var, "Tier 3 兜底 · 降至节能档仍达紧急温度时，临时限频 99% 暂停睿频（降温自动恢复）"),
+            (self.ind_cpu_var, "Tier 3A · CPU 过热优先独立细步降频 (4600→4200→3800→3400→3000 MHz，不连累 GPU)"),
+            (self.ind_gpu_var, "Tier 3A · GPU 过热优先独立细步锁频 (2200→2000→1800→1600→1400→1200 MHz，不连累 CPU)"),
+            (self.turbo_var, "Tier 3B 兜底 · 降至节能档仍达紧急温度时，临时限频 99% 暂停睿频（降温自动恢复）"),
         ):
             tk.Checkbutton(
                 sw_box,
@@ -459,6 +474,8 @@ class ThermalGuardDialog(tk.Toplevel):
         p = GUARD_PRESETS[key]
         self.dyn_var.set(bool(p["dynamic_fan"]))
         self.acpi_var.set(bool(p["use_acpi_temp"]))
+        self.ind_cpu_var.set(bool(p.get("independent_cpu_freq", True)))
+        self.ind_gpu_var.set(bool(p.get("independent_gpu_clock", True)))
         self.turbo_var.set(bool(p["emergency_turbo_clamp"]))
         mapping = {
             "guard_boost_cpu_temp": "boost_cpu_temp",
@@ -479,6 +496,8 @@ class ThermalGuardDialog(tk.Toplevel):
     def _save(self) -> None:
         self._cfg["guard_dynamic_fan"] = bool(self.dyn_var.get())
         self._cfg["guard_use_acpi_temp"] = bool(self.acpi_var.get())
+        self._cfg["guard_independent_cpu_freq"] = bool(self.ind_cpu_var.get())
+        self._cfg["guard_independent_gpu_clock"] = bool(self.ind_gpu_var.get())
         self._cfg["guard_emergency_turbo_clamp"] = bool(self.turbo_var.get())
         for key, var in self.vars.items():
             try:
@@ -519,8 +538,12 @@ class Alpha17App(tk.Tk):
         self._hw_gpu_curve: Optional[List[int]] = None
         self._last_status: Optional[EcStatus] = None
         self._last_sys_power: SystemPowerStatus = get_system_power_status()
+        self._last_gpu_tele: Optional[GpuTelemetry] = None
+        self.cpu_ctrl = CpuPowerController(demo=demo)
+        self.gpu_ctrl = GpuClockController(demo=demo)
         self.thermal_guard = ThermalGuard(GuardSettings.from_config(self.cfg))
-        self._boost_limiter = WindowsCpuBoostLimiter(demo=demo)
+        self.thermal_guard.notify_user_cpu_freq(int(self.cfg.get("cpu_freq_cap_mhz", 0)))
+        self.thermal_guard.notify_user_gpu_clock(int(self.cfg.get("gpu_clock_cap_mhz", 0)))
         self._guard_fast_poll = False
         self._last_guard_decision = ThermalDecision()
 
@@ -657,6 +680,133 @@ class Alpha17App(tk.Tk):
             hint = f"{spec['label']} (Ctrl+{i + 1}): {spec.get('desc', '')}"
             b.bind("<Enter>", lambda _e, text=hint: self.scen_hint_var.set(text))
             self._scenario_buttons[key] = b
+
+        # Independent CPU & GPU fine-grained tuning row
+        tune_row = tk.Frame(self, bg=BG)
+        tune_row.pack(fill="x", padx=12, pady=3)
+        tune_row.columnconfigure(0, weight=1, uniform="tune")
+        tune_row.columnconfigure(1, weight=1, uniform="tune")
+
+        # CPU independent fine control card
+        cpu_tune = tk.Frame(tune_row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        cpu_tune.grid(row=0, column=0, padx=(0, 4), sticky="nsew")
+        ct_hdr = tk.Frame(cpu_tune, bg=CARD)
+        ct_hdr.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(ct_hdr, text="CPU 独立细调 (原生 powrprof)", bg=CARD, fg=FG, font=FONT_SECTION).pack(side="left")
+        self.cpu_cap_badge = tk.StringVar(value="不限频率")
+        tk.Label(ct_hdr, textvariable=self.cpu_cap_badge, bg=CARD, fg=ACCENT, font=FONT_SMALL).pack(side="right")
+
+        ct_ctl = tk.Frame(cpu_tune, bg=CARD)
+        ct_ctl.pack(fill="x", padx=10, pady=(1, 6))
+        tk.Label(ct_ctl, text="上限:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        init_cpu_mhz = int(self.cfg.get("cpu_freq_cap_mhz", 0))
+        self.cpu_freq_var = tk.IntVar(value=init_cpu_mhz)
+        self.cpu_freq_preset_var = tk.StringVar(value="无限制" if init_cpu_mhz == 0 else f"{init_cpu_mhz} MHz")
+        cpu_opt = tk.OptionMenu(ct_ctl, self.cpu_freq_preset_var, *CPU_FREQ_LABELS, command=self._on_cpu_freq_preset)
+        cpu_opt.configure(bg=CARD_ALT, fg=FG, activebackground=BORDER, activeforeground=FG, highlightthickness=0, bd=0, font=FONT_SMALL)
+        cpu_opt["menu"].configure(bg=CARD_ALT, fg=FG, font=FONT_SMALL)
+        cpu_opt.pack(side="left", padx=(2, 4))
+
+        cpu_spin = tk.Spinbox(
+            ct_ctl,
+            from_=0,
+            to=6000,
+            increment=100,
+            width=5,
+            textvariable=self.cpu_freq_var,
+            bg=CARD_ALT,
+            fg=FG,
+            insertbackground=FG,
+            buttonbackground=CARD_ALT,
+            relief="flat",
+        )
+        cpu_spin.pack(side="left")
+        cpu_spin.bind("<Return>", lambda _e: self._apply_cpu_freq_cap())
+        tk.Button(
+            ct_ctl,
+            text="应用",
+            font=FONT_SMALL,
+            bg=ACCENT,
+            fg="#ffffff",
+            relief="flat",
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            command=self._apply_cpu_freq_cap,
+        ).pack(side="left", padx=(4, 6))
+
+        tk.Label(ct_ctl, text="睿频:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        cur_bm = int(self.cfg.get("cpu_boost_mode", 2))
+        self.cpu_boost_mode_var = tk.StringVar(value=CPU_BOOST_MODES.get(cur_bm, CPU_BOOST_MODES[2]))
+        bm_opt = tk.OptionMenu(ct_ctl, self.cpu_boost_mode_var, *BOOST_MODE_LABELS, command=self._on_cpu_boost_mode)
+        bm_opt.configure(bg=CARD_ALT, fg=FG, activebackground=BORDER, activeforeground=FG, highlightthickness=0, bd=0, font=FONT_SMALL)
+        bm_opt["menu"].configure(bg=CARD_ALT, fg=FG, font=FONT_SMALL)
+        bm_opt.pack(side="left", padx=(2, 0))
+
+        # GPU independent fine control card
+        gpu_tune = tk.Frame(tune_row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        gpu_tune.grid(row=0, column=1, padx=(4, 0), sticky="nsew")
+        gt_hdr = tk.Frame(gpu_tune, bg=CARD)
+        gt_hdr.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(gt_hdr, text="GPU 独立锁频 (NVIDIA NVML)", bg=CARD, fg=FG, font=FONT_SECTION).pack(side="left")
+        self.gpu_tele_badge = tk.StringVar(
+            value=(self.gpu_ctrl.gpu_name[:26] if self.gpu_ctrl.available else "未检测到 NVIDIA GPU")
+        )
+        tk.Label(gt_hdr, textvariable=self.gpu_tele_badge, bg=CARD, fg=GREEN if self.gpu_ctrl.available else MUTED, font=FONT_SMALL).pack(side="right")
+
+        gt_ctl = tk.Frame(gpu_tune, bg=CARD)
+        gt_ctl.pack(fill="x", padx=10, pady=(1, 6))
+        tk.Label(gt_ctl, text="核心上限:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        init_gpu_mhz = int(self.cfg.get("gpu_clock_cap_mhz", 0))
+        self.gpu_clock_var = tk.IntVar(value=init_gpu_mhz)
+        self.gpu_clock_preset_var = tk.StringVar(value="无限制" if init_gpu_mhz == 0 else f"{init_gpu_mhz} MHz")
+        gpu_opt = tk.OptionMenu(gt_ctl, self.gpu_clock_preset_var, *GPU_FREQ_LABELS, command=self._on_gpu_clock_preset)
+        gpu_opt.configure(bg=CARD_ALT, fg=FG, activebackground=BORDER, activeforeground=FG, highlightthickness=0, bd=0, font=FONT_SMALL)
+        gpu_opt["menu"].configure(bg=CARD_ALT, fg=FG, font=FONT_SMALL)
+        gpu_opt.pack(side="left", padx=(2, 4))
+
+        gpu_spin = tk.Spinbox(
+            gt_ctl,
+            from_=0,
+            to=3200,
+            increment=50,
+            width=5,
+            textvariable=self.gpu_clock_var,
+            bg=CARD_ALT,
+            fg=FG,
+            insertbackground=FG,
+            buttonbackground=CARD_ALT,
+            relief="flat",
+        )
+        gpu_spin.pack(side="left")
+        gpu_spin.bind("<Return>", lambda _e: self._apply_gpu_clock_cap())
+        gpu_btn_state = "normal" if self.gpu_ctrl.available else "disabled"
+        tk.Button(
+            gt_ctl,
+            text="应用",
+            font=FONT_SMALL,
+            bg=GREEN if self.gpu_ctrl.available else CARD_ALT,
+            fg="#0c1118" if self.gpu_ctrl.available else MUTED,
+            relief="flat",
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            state=gpu_btn_state,
+            command=self._apply_gpu_clock_cap,
+        ).pack(side="left", padx=(4, 4))
+        tk.Button(
+            gt_ctl,
+            text="解除限制",
+            font=FONT_SMALL,
+            bg=CARD_ALT,
+            fg=FG,
+            relief="flat",
+            padx=6,
+            pady=2,
+            cursor="hand2",
+            state=gpu_btn_state,
+            command=lambda: self._apply_gpu_clock_cap(0),
+        ).pack(side="left")
 
         # Fan control & curves card
         fan_card = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -1177,7 +1327,8 @@ class Alpha17App(tk.Tk):
                 [
                     f"Telemetry: CPU={st.cpu_temp}C/{st.cpu_rpm}RPM (duty {st.cpu_duty}%), GPU={st.gpu_temp}C/{st.gpu_rpm}RPM, ACPI={st.acpi_temp}, step={st.fan_step}",
                     f"Mode: scenario={st.scenario}, adv_fan={st.advanced_fan} (mismatch={st.fan_mode_mismatch}), boost={st.cooler_boost}, bat_limit={st.battery_limit}%",
-                    f"ThermalGuard: enabled={self.thermal_guard.settings.enabled}, state={self._last_guard_decision.state}, downshifted={self.thermal_guard.downshifted}, desired={self.thermal_guard.desired_scenario}, turbo_clamped={self._boost_limiter.is_clamped}",
+                    f"ThermalGuard: enabled={self.thermal_guard.settings.enabled}, state={self._last_guard_decision.state}, downshifted={self.thermal_guard.downshifted}, desired={self.thermal_guard.desired_scenario}, turbo_clamped={self.cpu_ctrl.is_throttle_clamped}",
+                    f"Per-Chip Tuning: CPU_cap={self.cpu_ctrl.current_freq_cap_mhz}MHz (boost_mode={self.cpu_ctrl.current_boost_mode}), GPU_cap={self.gpu_ctrl.locked_max_mhz}MHz (nvml={self.gpu_ctrl.available})",
                     f"Raw Regs: D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X} 34={st.r34:02X} 98={st.r98:02X}",
                     f"CPU Curve: {st.cpu_curve} @ {st.cpu_temps}",
                     f"GPU Curve: {st.gpu_curve} @ {st.gpu_temps}",
@@ -1253,6 +1404,7 @@ class Alpha17App(tk.Tk):
             if self.cfg.get("apply_on_start") and (self.ec.is_ec_verified or self.ec.allow_unverified_write):
                 self._log("启动时自动应用已保存配置...")
                 st2 = self.ec.apply_profile(self.cfg)
+                self._apply_saved_chip_tuning()
                 self._post_ui(lambda s=st2: self._update_ui_from_status(s, sync_curves=True))
                 if self.ec.last_verify_issues:
                     self._log("启动应用校验提示: " + "; ".join(self.ec.last_verify_issues))
@@ -1302,10 +1454,11 @@ class Alpha17App(tk.Tk):
             want_acpi = bool(self.cfg.get("thermal_guard_enabled") and self.cfg.get("guard_use_acpi_temp", True))
             st = self.ec.get_status(include_curves=need_curves, include_acpi=want_acpi)
             sp = get_system_power_status()
+            gt = self.gpu_ctrl.get_telemetry(ec_gpu_temp=st.gpu_temp) if self.gpu_ctrl.available else None
             self._curves_loaded_once = True
             self._post_ui(
-                lambda s=st, p=sp, sc=need_curves: self._update_ui_from_status(
-                    s, sync_curves=sc, sys_power=p, run_guard=True
+                lambda s=st, p=sp, g=gt, sc=need_curves: self._update_ui_from_status(
+                    s, sync_curves=sc, sys_power=p, gpu_tele=g, run_guard=True
                 )
             )
             if self.demo_mode:
@@ -1336,11 +1489,15 @@ class Alpha17App(tk.Tk):
         *,
         sync_curves: bool = False,
         sys_power: Optional[SystemPowerStatus] = None,
+        gpu_tele: Optional[GpuTelemetry] = None,
         run_guard: bool = False,
     ) -> None:
         if sys_power is not None:
             self._last_sys_power = sys_power
+        if gpu_tele is not None or st.gpu_temp <= 0:
+            self._last_gpu_tele = gpu_tele
         sp = self._last_sys_power
+        gt = self._last_gpu_tele
 
         # Telemetry cards
         self.cpu_temp_var.set(f"{st.cpu_temp} °C")
@@ -1406,23 +1563,46 @@ class Alpha17App(tk.Tk):
             self.gpu_curve_card.set_curve(st.gpu_curve, st.gpu_temps)
             self.custom_bat_var.set(st.battery_limit)
 
+        # Update per-chip badges (CPU cap + Optimus-safe GPU telemetry)
+        c_cap = self.cpu_ctrl.current_freq_cap_mhz
+        c_bm = CPU_BOOST_MODES.get(self.cpu_ctrl.current_boost_mode, "")
+        if self.cpu_ctrl.is_throttle_clamped:
+            self.cpu_cap_badge.set("⚠ 99% 紧急限频")
+        elif c_cap > 0:
+            self.cpu_cap_badge.set(f"上限 {c_cap} MHz · {c_bm}")
+        else:
+            self.cpu_cap_badge.set(f"不限频率 · {c_bm}")
+
+        if not self.gpu_ctrl.available:
+            self.gpu_tele_badge.set("未检测到 NVIDIA GPU")
+        elif st.gpu_temp <= 0:
+            self.gpu_tele_badge.set("dGPU 休眠中 (不唤醒)")
+        elif gt is not None:
+            cap_txt = f" · 上限{gt.locked_max_mhz}" if gt.locked_max_mhz > 0 else ""
+            throt_txt = " ⚠热降频" if gt.thermal_throttling else ""
+            self.gpu_tele_badge.set(f"{gt.power_w:.0f}W · {gt.graphics_mhz}MHz{cap_txt}{throt_txt}")
+        else:
+            cap_txt = f"上限 {self.gpu_ctrl.locked_max_mhz} MHz" if self.gpu_ctrl.locked_max_mhz > 0 else "不限频率"
+            self.gpu_tele_badge.set(cap_txt)
+
         self._last_status = st
         self._refresh_dirty_badge()
 
-        # Run 3-tier Smart Thermal Guard on poll updates
+        # Run 4-tier Smart Thermal Guard on poll updates
         if run_guard and self.thermal_guard.settings.enabled and (self.ec.is_ec_verified or self.ec.allow_unverified_write):
             decision = self.thermal_guard.evaluate(
                 st,
                 base_cpu_curve=list(self.cfg.get("cpu_curve", DEFAULT_CPU_CURVE)),
                 base_gpu_curve=list(self.cfg.get("gpu_curve", DEFAULT_GPU_CURVE)),
                 acpi_temp=st.acpi_temp,
+                gpu_control_available=self.gpu_ctrl.available,
                 now=time.monotonic(),
             )
             self._handle_guard_decision(decision)
 
         # Sync system tray tooltip & icon color
         guard_state = self._last_guard_decision.state
-        if guard_state in ("emergency", "downshifted"):
+        if guard_state in ("emergency", "downshifted", "stepping"):
             tray_accent = RED if guard_state == "emergency" else AMBER
         else:
             tray_accent = RED if st.cooler_boost else (GREEN if st.advanced_fan else ACCENT)
@@ -1450,6 +1630,7 @@ class Alpha17App(tk.Tk):
             "idle": GREEN,
             "dynamic": ACCENT,
             "boost": AMBER,
+            "stepping": AMBER,
             "downshifted": AMBER,
             "emergency": RED,
         }
@@ -1467,6 +1648,8 @@ class Alpha17App(tk.Tk):
                 dec.set_scenario is not None,
                 dec.set_curves is not None,
                 dec.restore_user_curves,
+                dec.set_cpu_freq_mhz is not None,
+                dec.set_gpu_clock_mhz is not None,
                 dec.set_turbo_clamp is not None,
             ]
         )
@@ -1478,8 +1661,16 @@ class Alpha17App(tk.Tk):
         user_adv = bool(self.cfg.get("advanced_fan", False))
 
         def work() -> None:
+            if dec.set_cpu_freq_mhz is not None:
+                ok = self.cpu_ctrl.set_freq_cap(dec.set_cpu_freq_mhz, by_guard=True)
+                if not ok:
+                    self._log("警告: 调整 CPU 频率上限 (PROCFREQMAX) 失败。")
+            if dec.set_gpu_clock_mhz is not None and self.gpu_ctrl.available:
+                ok, msg = self.gpu_ctrl.set_clock_cap(dec.set_gpu_clock_mhz, by_guard=True)
+                if not ok:
+                    self._log(f"警告: 调整 GPU 核心频率上限失败: {msg}")
             if dec.set_turbo_clamp is not None:
-                ok = self._boost_limiter.set_clamped(dec.set_turbo_clamp, cap_percent=99)
+                ok = self.cpu_ctrl.set_throttle_clamp(dec.set_turbo_clamp, cap_percent=99)
                 if not ok:
                     self._log("警告: 修改 Windows 处理器最大状态失败（powrprof.dll 返回异常）。")
             if dec.set_scenario is not None:
@@ -1543,6 +1734,93 @@ class Alpha17App(tk.Tk):
         self.dirty_lbl.configure(text="● 有未应用的曲线修改" if dirty else "")
 
     # ------------------------------------------------------------------ Actions
+
+    def _apply_saved_chip_tuning(self) -> None:
+        cpu_mhz = int(self.cfg.get("cpu_freq_cap_mhz", 0))
+        cpu_bm = int(self.cfg.get("cpu_boost_mode", 2))
+        gpu_mhz = int(self.cfg.get("gpu_clock_cap_mhz", 0))
+        if cpu_mhz > 0 or cpu_bm != 2:
+            self.cpu_ctrl.set_freq_cap(cpu_mhz, by_guard=False)
+            self.cpu_ctrl.set_boost_mode(cpu_bm)
+        if gpu_mhz > 0 and self.gpu_ctrl.available:
+            self.gpu_ctrl.set_clock_cap(gpu_mhz, by_guard=False)
+
+    def _on_cpu_freq_preset(self, label: str) -> None:
+        mhz = 0 if label == "无限制" else int(label.split()[0])
+        self.cpu_freq_var.set(mhz)
+        self._apply_cpu_freq_cap(mhz)
+
+    def _apply_cpu_freq_cap(self, explicit_mhz: Optional[int] = None) -> None:
+        try:
+            raw = int(self.cpu_freq_var.get()) if explicit_mhz is None else int(explicit_mhz)
+        except Exception:
+            raw = 0
+        mhz = 0 if raw <= 0 else max(1500, min(6000, raw))
+        self.cpu_freq_var.set(mhz)
+        self.cpu_freq_preset_var.set("无限制" if mhz == 0 else f"{mhz} MHz")
+        self.cfg["cpu_freq_cap_mhz"] = mhz
+        self.thermal_guard.notify_user_cpu_freq(mhz)
+        self._save_cfg()
+
+        def work() -> None:
+            ok = self.cpu_ctrl.set_freq_cap(mhz, by_guard=False)
+            if ok:
+                txt = "无限制" if mhz == 0 else f"{mhz} MHz"
+                self._log(f"已独立设置 CPU 频率上限 (PROCFREQMAX): {txt}")
+                if self._last_status:
+                    st = self._last_status
+                    self._post_ui(lambda s=st: self._update_ui_from_status(s))
+            else:
+                self._log("设置 CPU 频率上限失败（powrprof.dll 返回异常）。")
+
+        self._submit_cmd(work, "设置 CPU 频率上限")
+
+    def _on_cpu_boost_mode(self, label: str) -> None:
+        mode = BOOST_LABEL_TO_MODE.get(label, 2)
+        self.cfg["cpu_boost_mode"] = mode
+        self._save_cfg()
+
+        def work() -> None:
+            ok = self.cpu_ctrl.set_boost_mode(mode)
+            if ok:
+                self._log(f"已独立设置 CPU 睿频策略 (PERFBOOSTMODE): {label}")
+                if self._last_status:
+                    st = self._last_status
+                    self._post_ui(lambda s=st: self._update_ui_from_status(s))
+            else:
+                self._log("设置 CPU 睿频策略失败。")
+
+        self._submit_cmd(work, "设置 CPU 睿频策略")
+
+    def _on_gpu_clock_preset(self, label: str) -> None:
+        mhz = 0 if label == "无限制" else int(label.split()[0])
+        self.gpu_clock_var.set(mhz)
+        self._apply_gpu_clock_cap(mhz)
+
+    def _apply_gpu_clock_cap(self, explicit_mhz: Optional[int] = None) -> None:
+        if not self.gpu_ctrl.available:
+            self._log("未检测到可用 NVIDIA GPU / NVML，无法调整 GPU 核心频限。")
+            return
+        try:
+            raw = int(self.gpu_clock_var.get()) if explicit_mhz is None else int(explicit_mhz)
+        except Exception:
+            raw = 0
+        mhz = 0 if raw <= 0 else max(900, min(3200, raw))
+        self.gpu_clock_var.set(mhz)
+        self.gpu_clock_preset_var.set("无限制" if mhz == 0 else f"{mhz} MHz")
+        self.cfg["gpu_clock_cap_mhz"] = mhz
+        self.thermal_guard.notify_user_gpu_clock(mhz)
+        self._save_cfg()
+
+        def work() -> None:
+            ok, msg = self.gpu_ctrl.set_clock_cap(mhz, by_guard=False)
+            self._log(msg if ok else f"设置 GPU 核心频限失败: {msg}")
+            if ok and self._last_status:
+                st = self._last_status
+                gt = self.gpu_ctrl.get_telemetry(ec_gpu_temp=st.gpu_temp)
+                self._post_ui(lambda s=st, g=gt: self._update_ui_from_status(s, gpu_tele=g))
+
+        self._submit_cmd(work, "设置 GPU 核心频限")
 
     def _apply_scenario(self, mode: str) -> None:
         if mode not in SCENARIOS:
@@ -1722,6 +2000,7 @@ class Alpha17App(tk.Tk):
             self._log(f"{reason}: 正在重连 MSI_ACPI 并重新下发目标配置...")
             self.ec.reconnect()
             st = self.ec.apply_profile(snapshot)
+            self._apply_saved_chip_tuning()
             self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
             issues = verify_profile(st, snapshot)
             if issues:
@@ -1793,7 +2072,11 @@ class Alpha17App(tk.Tk):
             return
         self._closing = True
         try:
-            self._boost_limiter.restore_if_needed()
+            self.cpu_ctrl.restore_guard_overrides()
+        except Exception:
+            pass
+        try:
+            self.gpu_ctrl.close()
         except Exception:
             pass
         try:
