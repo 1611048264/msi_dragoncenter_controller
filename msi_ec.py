@@ -382,10 +382,10 @@ def decode_status_from_regs(
     r34 = vals.get(REG_ADV_FAN_FLAG, 0x01)
     r98 = vals.get(REG_COOLER_BOOST, 0x06)
     silent = bool(d4 & 0x10)
-    d4_adv = bool(d4 & 0x40)
-    r34_adv = r34 == 0x00
-    adv = d4_adv and r34_adv
-    mismatch = d4_adv != r34_adv
+    # EC[0xD4] bit 6 (0x40) is the authoritative advanced-fan-curve indicator on Alpha 17 C7VF;
+    # EC firmware may update 0x34 independently across shift/boost transitions.
+    adv = bool(d4 & 0x40)
+    mismatch = False
 
     if d2 == 0xC4:
         scenario = "extreme"
@@ -453,8 +453,6 @@ def verify_profile(status: EcStatus, cfg: dict) -> List[str]:
     target_adv = bool(cfg.get("advanced_fan", False)) and target_scenario != "silent"
     if status.advanced_fan != target_adv:
         issues.append(f"高级曲线状态不符(期望 {target_adv}, 实测 {status.advanced_fan})")
-    if status.fan_mode_mismatch:
-        issues.append(f"D4/34 寄存器状态不一致(D4={status.d4:02X}, 34={status.r34:02X})")
 
     target_boost = bool(cfg.get("cooler_boost", False))
     if status.cooler_boost != target_boost:

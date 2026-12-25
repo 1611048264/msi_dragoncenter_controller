@@ -1519,14 +1519,10 @@ class Alpha17App(tk.Tk):
 
         scen_label = str(SCENARIOS.get(st.scenario, {}).get("label", st.scenario))
         self.mode_main_var.set(scen_label)
-        if st.fan_mode_mismatch:
-            self.mode_sub_var.set("⚠ D4/34 寄存器不一致 · 建议重应用")
-            self.mode_val_lbl.configure(fg=AMBER)
-        else:
-            self.mode_val_lbl.configure(fg=FG)
-            self.mode_sub_var.set(
-                f"曲线: {'高级' if st.advanced_fan else '自动'} · 强冷: {'开' if st.cooler_boost else '关'}"
-            )
+        self.mode_val_lbl.configure(fg=FG)
+        self.mode_sub_var.set(
+            f"曲线: {'高级' if st.advanced_fan else '自动'} · 强冷: {'开' if st.cooler_boost else '关'}"
+        )
 
         self.raw_reg_var.set(
             f"D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X} 34={st.r34:02X} 98={st.r98:02X}"
@@ -1579,7 +1575,7 @@ class Alpha17App(tk.Tk):
             self.gpu_tele_badge.set("dGPU 休眠中 (不唤醒)")
         elif gt is not None:
             cap_txt = f" · 上限{gt.locked_max_mhz}" if gt.locked_max_mhz > 0 else ""
-            throt_txt = " ⚠热降频" if gt.thermal_throttling else ""
+            throt_txt = f" ⚠{gt.throttle_label or '热降频'}" if gt.thermal_throttling else ""
             self.gpu_tele_badge.set(f"{gt.power_w:.0f}W · {gt.graphics_mhz}MHz{cap_txt}{throt_txt}")
         else:
             cap_txt = f"上限 {self.gpu_ctrl.locked_max_mhz} MHz" if self.gpu_ctrl.locked_max_mhz > 0 else "不限频率"

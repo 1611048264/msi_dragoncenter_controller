@@ -72,11 +72,11 @@ class TestMsiEcLogic(unittest.TestCase):
         self.assertFalse(st.fan_mode_mismatch)
         self.assertEqual(st.battery_limit, 80)
 
-        # Partial state mismatch: D4 bit6 set, but 0x34 is still 0x01
-        mismatch_regs = {**base, msi_ec.REG_FAN_MODE: 0x4D, msi_ec.REG_ADV_FAN_FLAG: 0x01}
-        st_m = msi_ec.decode_status_from_regs(mismatch_regs)
-        self.assertFalse(st_m.advanced_fan)
-        self.assertTrue(st_m.fan_mode_mismatch)
+        # D4 bit6 (0x40) is authoritative for advanced_fan even if EC updates 0x34 independently
+        d4_only_regs = {**base, msi_ec.REG_FAN_MODE: 0x4D, msi_ec.REG_ADV_FAN_FLAG: 0x01}
+        st_m = msi_ec.decode_status_from_regs(d4_only_regs)
+        self.assertTrue(st_m.advanced_fan)
+        self.assertFalse(st_m.fan_mode_mismatch)
 
         # Proper advanced fan: D4 bit6 set AND 0x34 == 0x00
         adv_regs = {**base, msi_ec.REG_FAN_MODE: 0x4D, msi_ec.REG_ADV_FAN_FLAG: 0x00}

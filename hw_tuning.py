@@ -61,6 +61,7 @@ class GpuTelemetry:
     max_clock_mhz: int = 0
     locked_max_mhz: int = 0     # 0 = unlimited
     thermal_throttling: bool = False
+    throttle_label: str = ""
 
 
 class CpuPowerController:
@@ -272,6 +273,7 @@ _NVML_CLOCK_GRAPHICS = 0
 _NVML_CLOCK_MEM = 2
 _NVML_THROTTLE_SW_THERMAL = 0x0000000000000020
 _NVML_THROTTLE_HW_THERMAL = 0x0000000000000040
+_NVML_THROTTLE_HW_POWER_BRAKE = 0x0000000000000080
 
 
 def _load_nvml_dll() -> Any:
@@ -438,8 +440,18 @@ class GpuClockController:
             lib.nvmlDeviceGetClockInfo(hdl, _NVML_CLOCK_GRAPHICS, ctypes.byref(gr))
             lib.nvmlDeviceGetClockInfo(hdl, _NVML_CLOCK_MEM, ctypes.byref(mem))
             if hasattr(lib, "nvmlDeviceGetCurrentClocksThrottleReasons"):
-                lib.nvmlDeviceGetCurrentClocksThrottleReasons(hdl, ctypes.byref(reasons))
-            throttling = bool(reasons.value & (_NVML_THROTTLE_SW_THERMAL | _NVML_THROTTLE_HW_THERMAL))
+                rc = lib.nvmlDeviceGetCurrentClocksThrottleReasons(hdl, ctypes.byref(reasons))
+                if rc != _NVML_SUCCESS:
+                    reasons.value = 0
+            r_val = int(reasons.value)
+            throttling = bool(r_val & (_NVML_THROTTLE_SW_THERMAL | _NVML_THROTTLE_HW_THERMAL | _NVML_THROTTLE_HW_POWER_BRAKE))
+            t_label = ""
+            if r_val & _NVML_THROTTLE_HW_THERMAL:
+                t_label = "HW热锁"
+            elif r_val & _NVML_THROTTLE_HW_POWER_BRAKE:
+                t_label = "功耗刹车"
+            elif r_val & _NVML_THROTTLE_SW_THERMAL:
+                t_label = "SW热降频"
             return GpuTelemetry(
                 name=self.gpu_name,
                 temp_c=int(temp.value),
@@ -449,6 +461,7 @@ class GpuClockController:
                 max_clock_mhz=self.max_clock_mhz,
                 locked_max_mhz=self.locked_max_mhz,
                 thermal_throttling=throttling,
+                throttle_label=t_label,
             )
         return None
 
@@ -474,7 +487,9 @@ class GpuClockController:
                             return True, "已解除 GPU 核心频率限制 (NVML)"
                 else:
                     if hasattr(self._nvml, "nvmlDeviceSetGpuLockedClocks"):
-                        rc = self._nvml.nvmlDeviceSetGpuLockedClocks(self._handle, 0, cap)
+                        rc = self._nvml.nvmlDeviceSetGpuLockedClocks(self._handle, 210, cap)
+                        if rc != _NVML_SUCCESS:
+                            rc = self._nvml.nvmlDeviceSetGpuLockedClocks(self._handle, 0, cap)
                         if rc == _NVML_SUCCESS:
                             self.locked_max_mhz = cap
                             return True, f"已设置 GPU 核心频率上限: {cap} MHz (NVML)"
@@ -483,7 +498,7 @@ class GpuClockController:
 
         # Fallback to nvidia-smi CLI
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        cmd = ["nvidia-smi", "-rgc"] if cap == 0 else ["nvidia-smi", "-lgc", f"0,{cap}"]
+        cmd = ["nvidia-smi", "-rgc"] if cap == 0 else ["nvidia-smi", "-lgc", f"210,{cap}"]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags, timeout=5)
             if res.returncode == 0:
