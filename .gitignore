@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 *.pyo
 config.json
+config.json.tmp*
+config.json.bak
+.pytest_cache/

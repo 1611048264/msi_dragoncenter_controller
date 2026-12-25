@@ -1,16 +1,27 @@
-"""Dark-themed Tkinter GUI for MSI Alpha 17 C7VF (native ACPI-WMI, no drivers)."""
+"""Dark-themed Tkinter GUI for MSI Alpha 17 C7VF (native ACPI-WMI, zero third-party deps)."""
 
 from __future__ import annotations
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from datetime import datetime
+from pathlib import Path
+import queue
+import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, scrolledtext
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
-from config import load_config, save_config
+from config import (
+    FAN_CURVE_PRESETS,
+    config_exists,
+    load_config,
+    save_config,
+    sync_config_from_status,
+)
 from msi_ec import (
     DEFAULT_CPU_CURVE,
     DEFAULT_CPU_TEMPS,
@@ -18,10 +29,33 @@ from msi_ec import (
     DEFAULT_GPU_TEMPS,
     SCENARIOS,
     EcStatus,
+    MockEcClient,
     MsiEcClient,
+    format_charge_state,
     is_admin,
+    verify_profile,
 )
-from power_watch import PBT_APMRESUMEAUTOMATIC, PowerResumeWatcher
+from power_watch import (
+    PBT_APMRESUMEAUTOMATIC,
+    PowerResumeWatcher,
+    SystemPowerStatus,
+    get_system_power_status,
+)
+from thermal_guard import (
+    GUARD_PRESETS,
+    GuardSettings,
+    ThermalDecision,
+    ThermalGuard,
+    WindowsCpuBoostLimiter,
+)
+from win_utils import (
+    SingleInstanceLock,
+    SystemTrayIcon,
+    is_autostart_enabled,
+    notify_existing_instance,
+    relaunch_as_admin,
+    set_autostart,
+)
 
 # Theme palette
 BG = "#11141b"
@@ -35,13 +69,18 @@ ACCENT_HOVER = "#639cff"
 GREEN = "#3ecf8e"
 RED = "#ff5d5d"
 AMBER = "#f5a623"
+PURPLE = "#9b72ff"
 
-FONT_TITLE = ("Microsoft YaHei UI", 14, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 13, "bold")
 FONT_SECTION = ("Microsoft YaHei UI", 10, "bold")
 FONT_BODY = ("Microsoft YaHei UI", 9)
 FONT_SMALL = ("Microsoft YaHei UI", 8)
-FONT_VALUE = ("Consolas", 16, "bold")
+FONT_VALUE = ("Consolas", 15, "bold")
 FONT_MONO = ("Consolas", 8)
+
+MAX_LOG_LINES = 500
+SCENARIO_KEYS = list(SCENARIOS.keys())
+SCENARIO_LABEL_TO_KEY = {str(SCENARIOS[k]["label"]): k for k in SCENARIO_KEYS}
 
 
 def enable_dpi_awareness() -> None:
@@ -54,29 +93,69 @@ def enable_dpi_awareness() -> None:
             pass
 
 
-class FanCurveCard(tk.Frame):
-    """Compact 6-slider fan curve editor for CPU or GPU."""
+def temp_color(temp: int) -> str:
+    if temp >= 85:
+        return RED
+    if temp >= 72:
+        return AMBER
+    if temp > 0:
+        return FG
+    return MUTED
 
-    def __init__(self, master: tk.Widget, title: str, temps: List[int], initial: List[int]) -> None:
+
+class FanCurveCard(tk.Frame):
+    """6-slider fan curve editor with live curve preview canvas, current-temp marker & wheel support."""
+
+    def __init__(
+        self,
+        master: tk.Widget,
+        title: str,
+        temps: List[int],
+        initial: List[int],
+        accent: str,
+        *,
+        is_monotonic_fn: Callable[[], bool],
+        on_change: Callable[[], None],
+    ) -> None:
         super().__init__(master, bg=CARD_ALT, highlightthickness=1, highlightbackground=BORDER)
+        self._accent = accent
+        self._temps = [int(t) for t in temps[:6]]
+        self._current_temp: Optional[int] = None
+        self._is_monotonic_fn = is_monotonic_fn
+        self._on_change = on_change
+        self._updating = False
+
         self.title_var = tk.StringVar(value=title)
+        self.live_hint_var = tk.StringVar(value="")
         self.temp_labels: List[tk.Label] = []
         self.val_vars: List[tk.IntVar] = []
         self.val_labels: List[tk.Label] = []
 
-        hdr = tk.Label(self, textvariable=self.title_var, bg=CARD_ALT, fg=FG, font=FONT_SECTION)
-        hdr.pack(anchor="w", padx=10, pady=(8, 2))
+        hdr = tk.Frame(self, bg=CARD_ALT)
+        hdr.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(hdr, textvariable=self.title_var, bg=CARD_ALT, fg=FG, font=FONT_SECTION).pack(side="left")
+        tk.Label(hdr, textvariable=self.live_hint_var, bg=CARD_ALT, fg=MUTED, font=FONT_SMALL).pack(side="right")
+
+        self.canvas = tk.Canvas(
+            self,
+            height=54,
+            bg="#121620",
+            highlightthickness=1,
+            highlightbackground="#262e40",
+        )
+        self.canvas.pack(fill="x", padx=10, pady=(2, 4))
+        self.canvas.bind("<Configure>", lambda _e: self._redraw_chart())
 
         grid = tk.Frame(self, bg=CARD_ALT)
-        grid.pack(fill="x", padx=8, pady=(0, 8))
+        grid.pack(fill="x", padx=6, pady=(0, 6))
 
         for i in range(6):
             col = tk.Frame(grid, bg=CARD_ALT)
-            col.grid(row=0, column=i, padx=4, sticky="n")
+            col.grid(row=0, column=i, padx=2, sticky="n")
             grid.columnconfigure(i, weight=1)
 
             v = tk.IntVar(value=int(initial[i]))
-            vl = tk.Label(col, text=f"{v.get()}%", bg=CARD_ALT, fg=ACCENT, font=FONT_SMALL)
+            vl = tk.Label(col, text=f"{v.get()}%", bg=CARD_ALT, fg=accent, font=FONT_SMALL)
             vl.pack()
 
             scale = tk.Scale(
@@ -86,118 +165,479 @@ class FanCurveCard(tk.Frame):
                 orient="vertical",
                 variable=v,
                 showvalue=False,
-                length=105,
+                length=82,
                 width=12,
-                sliderlength=14,
+                sliderlength=13,
                 bg=CARD_ALT,
                 fg=FG,
                 troughcolor="#0e1118",
-                activebackground=ACCENT,
+                activebackground=accent,
                 highlightthickness=0,
                 bd=0,
-                command=lambda val, lbl=vl: lbl.configure(text=f"{int(float(val))}%"),
+                command=lambda val, idx=i: self._on_slider_move(idx, int(float(val))),
             )
-            scale.pack(pady=2)
+            scale.pack(pady=1)
+            scale.bind("<MouseWheel>", lambda ev, idx=i: self._on_wheel(ev, idx))
 
-            tl = tk.Label(col, text=f"{temps[i]}°C", bg=CARD_ALT, fg=MUTED, font=FONT_SMALL)
+            tl = tk.Label(col, text=f"{self._temps[i]}°C", bg=CARD_ALT, fg=MUTED, font=FONT_SMALL)
             tl.pack()
 
             self.val_vars.append(v)
             self.val_labels.append(vl)
             self.temp_labels.append(tl)
 
+    def _on_wheel(self, event: tk.Event, idx: int) -> str:
+        delta = 5 if event.delta > 0 else -5
+        new_val = max(0, min(150, self.val_vars[idx].get() + delta))
+        self.val_vars[idx].set(new_val)
+        self._on_slider_move(idx, new_val)
+        return "break"
+
+    def _on_slider_move(self, idx: int, val: int) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            clamped = max(0, min(150, int(val)))
+            if self.val_vars[idx].get() != clamped:
+                self.val_vars[idx].set(clamped)
+            self.val_labels[idx].configure(text=f"{clamped}%")
+            if self._is_monotonic_fn():
+                for j in range(idx + 1, 6):
+                    if self.val_vars[j].get() < clamped:
+                        self.val_vars[j].set(clamped)
+                        self.val_labels[j].configure(text=f"{clamped}%")
+                for j in range(0, idx):
+                    if self.val_vars[j].get() > clamped:
+                        self.val_vars[j].set(clamped)
+                        self.val_labels[j].configure(text=f"{clamped}%")
+            self._redraw_chart()
+            self._on_change()
+        finally:
+            self._updating = False
+
     def get_curve(self) -> List[int]:
         return [max(0, min(150, int(v.get()))) for v in self.val_vars]
 
     def set_curve(self, speeds: List[int], temps: Optional[List[int]] = None) -> None:
-        for i, spd in enumerate(speeds[:6]):
-            clamped = max(0, min(150, int(spd)))
-            self.val_vars[i].set(clamped)
-            self.val_labels[i].configure(text=f"{clamped}%")
-        if temps:
-            for i, t in enumerate(temps[:6]):
-                self.temp_labels[i].configure(text=f"{int(t)}°C")
+        self._updating = True
+        try:
+            for i, spd in enumerate(speeds[:6]):
+                clamped = max(0, min(150, int(spd)))
+                self.val_vars[i].set(clamped)
+                self.val_labels[i].configure(text=f"{clamped}%")
+            if temps and len(temps) >= 6:
+                self._temps = [int(t) for t in temps[:6]]
+                for i, t in enumerate(self._temps):
+                    self.temp_labels[i].configure(text=f"{t}°C")
+            self._redraw_chart()
+        finally:
+            self._updating = False
+
+    def set_live_temp(self, temp: int) -> None:
+        self._current_temp = int(temp)
+        active_idx = -1
+        for i, t in enumerate(self._temps):
+            if temp >= t:
+                active_idx = i
+        for i, lbl in enumerate(self.temp_labels):
+            if i == active_idx:
+                lbl.configure(fg=self._accent, font=("Microsoft YaHei UI", 8, "bold"))
+            else:
+                lbl.configure(fg=MUTED, font=FONT_SMALL)
+        target_spd = self.val_vars[active_idx].get() if active_idx >= 0 else self.val_vars[0].get()
+        self.live_hint_var.set(f"当前 {temp}°C → 目标 {target_spd}%")
+        self._redraw_chart()
+
+    def _redraw_chart(self) -> None:
+        c = self.canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 40 or h < 20:
+            return
+        c.delete("all")
+        pad_x, pad_y = 14, 8
+        plot_w = max(1, w - 2 * pad_x)
+        plot_h = max(1, h - 2 * pad_y)
+
+        # Horizontal reference grid at 50% and 100%
+        for ref in (50, 100):
+            y = pad_y + plot_h * (1.0 - ref / 150.0)
+            c.create_line(pad_x, y, w - pad_x, y, fill="#232a3b", dash=(2, 3))
+            c.create_text(pad_x + 2, y - 5, text=f"{ref}%", fill="#505c78", font=("Consolas", 7), anchor="w")
+
+        speeds = self.get_curve()
+        pts: List[tuple[float, float]] = []
+        for i, spd in enumerate(speeds):
+            x = pad_x + plot_w * (i / 5.0)
+            y = pad_y + plot_h * (1.0 - spd / 150.0)
+            pts.append((x, y))
+
+        # Filled polygon below curve
+        poly: List[float] = [pts[0][0], pad_y + plot_h]
+        for x, y in pts:
+            poly.extend([x, y])
+        poly.extend([pts[-1][0], pad_y + plot_h])
+        c.create_polygon(poly, fill="#1c273d", outline="")
+
+        # Polyline and dots
+        flat = [coord for pt in pts for coord in pt]
+        c.create_line(flat, fill=self._accent, width=2, smooth=False)
+        for x, y in pts:
+            c.create_oval(x - 3, y - 3, x + 3, y + 3, fill=self._accent, outline="#0e1118", width=1)
+
+        # Live temperature vertical cursor
+        if self._current_temp is not None and len(self._temps) == 6:
+            t_min = self._temps[0]
+            t_max = max(t_min + 1, self._temps[-1])
+            ratio = max(0.0, min(1.0, (self._current_temp - t_min) / float(t_max - t_min)))
+            tx = pad_x + plot_w * ratio
+            c.create_line(tx, pad_y, tx, pad_y + plot_h, fill=AMBER, width=1, dash=(3, 2))
+
+
+class ThermalGuardDialog(tk.Toplevel):
+    """Modal configuration dialog for the 3-tier Smart Thermal Guard."""
+
+    def __init__(self, parent: "Alpha17App", cfg: Dict[str, Any], on_save: Callable[[], None]) -> None:
+        super().__init__(parent)
+        self.title("智能温控护盾参数设置")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self._cfg = cfg
+        self._on_save = on_save
+
+        wrap = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        wrap.pack(fill="both", expand=True, padx=12, pady=12)
+
+        tk.Label(
+            wrap,
+            text="三层纵深防过热保护（防止 100°C+ 死锁降频）",
+            bg=CARD,
+            fg=FG,
+            font=FONT_SECTION,
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+        tk.Label(
+            wrap,
+            text="说明: 实测 Alpha 17 的 ACPI 热区温度比 EC[0x68] 约高 10°C，建议保持双源联动。",
+            bg=CARD,
+            fg=MUTED,
+            font=FONT_SMALL,
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+
+        # Presets row
+        preset_row = tk.Frame(wrap, bg=CARD)
+        preset_row.pack(fill="x", padx=12, pady=(0, 8))
+        tk.Label(preset_row, text="快速方案:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(0, 6))
+        for pkey, pspec in GUARD_PRESETS.items():
+            tk.Button(
+                preset_row,
+                text=str(pspec["label"]),
+                font=FONT_SMALL,
+                bg=CARD_ALT,
+                fg=FG,
+                activebackground=ACCENT,
+                activeforeground="#ffffff",
+                relief="flat",
+                padx=8,
+                pady=4,
+                cursor="hand2",
+                command=lambda k=pkey: self._apply_preset(k),
+            ).pack(side="left", padx=3)
+
+        # Feature switches
+        sw_box = tk.Frame(wrap, bg=CARD_ALT, highlightthickness=1, highlightbackground=BORDER)
+        sw_box.pack(fill="x", padx=12, pady=4)
+        self.dyn_var = tk.BooleanVar(value=bool(cfg.get("guard_dynamic_fan", True)))
+        self.acpi_var = tk.BooleanVar(value=bool(cfg.get("guard_use_acpi_temp", True)))
+        self.turbo_var = tk.BooleanVar(value=bool(cfg.get("guard_emergency_turbo_clamp", True)))
+
+        for var, text in (
+            (self.dyn_var, "Tier 1 · 动态细腻调速 + 升温斜率预判（突破 6 档粗步长，保留硬件安全底线）"),
+            (self.acpi_var, "双源测温 · 联合读取 Windows ACPI 热区温度（提前感知芯片核心冲顶）"),
+            (self.turbo_var, "Tier 3 兜底 · 降至节能档仍达紧急温度时，临时限频 99% 暂停睿频（降温自动恢复）"),
+        ):
+            tk.Checkbutton(
+                sw_box,
+                text=text,
+                variable=var,
+                bg=CARD_ALT,
+                fg=FG,
+                selectcolor=CARD,
+                activebackground=CARD_ALT,
+                activeforeground=FG,
+                font=FONT_SMALL,
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=3)
+
+        # Threshold grid
+        grid = tk.Frame(wrap, bg=CARD)
+        grid.pack(fill="x", padx=12, pady=8)
+
+        self.vars: Dict[str, tk.IntVar] = {}
+        rows = [
+            ("Tier 2 强冷介入阈值 (°C)", [
+                ("CPU EC", "guard_boost_cpu_temp", 70, 96, 88),
+                ("GPU EC", "guard_boost_gpu_temp", 65, 90, 82),
+                ("ACPI 热区", "guard_boost_acpi_temp", 80, 102, 95),
+            ]),
+            ("Tier 3 效能降档阈值 (°C)", [
+                ("CPU EC", "guard_stepdown_cpu_temp", 75, 98, 91),
+                ("GPU EC", "guard_stepdown_gpu_temp", 70, 93, 85),
+                ("ACPI 热区", "guard_stepdown_acpi_temp", 84, 104, 97),
+            ]),
+            ("紧急快降 / 兜底阈值 (°C)", [
+                ("CPU EC", "guard_emergency_cpu_temp", 80, 100, 94),
+                ("ACPI 热区", "guard_emergency_acpi_temp", 86, 106, 99),
+            ]),
+            ("防抖确认时间 (秒)", [
+                ("高温降档确认", "guard_stepdown_hold_sec", 2, 30, 6),
+                ("低温回升确认", "guard_recover_hold_sec", 8, 120, 20),
+            ]),
+        ]
+
+        for r_idx, (row_title, fields) in enumerate(rows):
+            tk.Label(grid, text=row_title, bg=CARD, fg=FG, font=FONT_SMALL).grid(
+                row=r_idx, column=0, sticky="w", pady=4, padx=(0, 8)
+            )
+            f_frame = tk.Frame(grid, bg=CARD)
+            f_frame.grid(row=r_idx, column=1, sticky="w", pady=4)
+            for label, key, lo, hi, default in fields:
+                v = tk.IntVar(value=int(cfg.get(key, default)))
+                self.vars[key] = v
+                tk.Label(f_frame, text=label, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(4, 2))
+                tk.Spinbox(
+                    f_frame,
+                    from_=lo,
+                    to=hi,
+                    width=4,
+                    textvariable=v,
+                    bg=CARD_ALT,
+                    fg=FG,
+                    insertbackground=FG,
+                    buttonbackground=CARD_ALT,
+                    relief="flat",
+                ).pack(side="left", padx=(0, 6))
+
+        # Action buttons
+        btns = tk.Frame(wrap, bg=CARD)
+        btns.pack(fill="x", padx=12, pady=(4, 10))
+        tk.Button(
+            btns,
+            text="保存并生效",
+            font=FONT_BODY,
+            bg=ACCENT,
+            fg="#ffffff",
+            activebackground=ACCENT_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            command=self._save,
+        ).pack(side="right")
+        tk.Button(
+            btns,
+            text="取消",
+            font=FONT_BODY,
+            bg=CARD_ALT,
+            fg=FG,
+            relief="flat",
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=self.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + max(20, (parent.winfo_width() - self.winfo_reqwidth()) // 2)
+        py = parent.winfo_rooty() + max(20, (parent.winfo_height() - self.winfo_reqheight()) // 2)
+        self.geometry(f"+{px}+{py}")
+
+    def _apply_preset(self, key: str) -> None:
+        p = GUARD_PRESETS[key]
+        self.dyn_var.set(bool(p["dynamic_fan"]))
+        self.acpi_var.set(bool(p["use_acpi_temp"]))
+        self.turbo_var.set(bool(p["emergency_turbo_clamp"]))
+        mapping = {
+            "guard_boost_cpu_temp": "boost_cpu_temp",
+            "guard_boost_gpu_temp": "boost_gpu_temp",
+            "guard_boost_acpi_temp": "boost_acpi_temp",
+            "guard_stepdown_cpu_temp": "stepdown_cpu_temp",
+            "guard_stepdown_gpu_temp": "stepdown_gpu_temp",
+            "guard_stepdown_acpi_temp": "stepdown_acpi_temp",
+            "guard_emergency_cpu_temp": "emergency_cpu_temp",
+            "guard_emergency_acpi_temp": "emergency_acpi_temp",
+            "guard_stepdown_hold_sec": "stepdown_hold_sec",
+            "guard_recover_hold_sec": "recover_hold_sec",
+        }
+        for cfg_k, p_k in mapping.items():
+            if cfg_k in self.vars:
+                self.vars[cfg_k].set(int(p[p_k]))
+
+    def _save(self) -> None:
+        self._cfg["guard_dynamic_fan"] = bool(self.dyn_var.get())
+        self._cfg["guard_use_acpi_temp"] = bool(self.acpi_var.get())
+        self._cfg["guard_emergency_turbo_clamp"] = bool(self.turbo_var.get())
+        for key, var in self.vars.items():
+            try:
+                self._cfg[key] = int(var.get())
+            except Exception:
+                pass
+        self._on_save()
+        self.destroy()
 
 
 class Alpha17App(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, *, demo: bool = False, start_minimized: bool = False) -> None:
         super().__init__()
-        self.title("Alpha 17 C7VF 控制器 (Native WMI)")
-        self.configure(bg=BG)
-        self.geometry("820x740")
-        self.minsize(760, 680)
+        self.demo_mode = demo
+        self.start_minimized = start_minimized
+        self.script_path = Path(__file__).resolve()
 
+        title_suffix = " [模拟模式]" if demo else " (Native WMI)"
+        self.title(f"Alpha 17 C7VF 控制器{title_suffix}")
+        self.configure(bg=BG)
+
+        self._config_existed_on_start = True if demo else config_exists()
         self.cfg = load_config()
-        self.ec = MsiEcClient()
-        self.power_watcher = PowerResumeWatcher(self._on_system_resume)
+        self.ec: Any = MockEcClient() if demo else MsiEcClient()
+        self.admin_ok = True if demo else is_admin()
+
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._cmd_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="EcCmd")
+        self._pending_cmds = 0
+        self._cmd_count_lock = threading.Lock()
+        self._resume_gen = 0
         self._closing = False
+        self._hidden_to_tray = False
+        self._tray_hint_shown = False
         self._poll_busy = False
         self._curves_loaded_once = False
+        self._hw_cpu_curve: Optional[List[int]] = None
+        self._hw_gpu_curve: Optional[List[int]] = None
+        self._last_status: Optional[EcStatus] = None
+        self._last_sys_power: SystemPowerStatus = get_system_power_status()
+        self.thermal_guard = ThermalGuard(GuardSettings.from_config(self.cfg))
+        self._boost_limiter = WindowsCpuBoostLimiter(demo=demo)
+        self._guard_fast_poll = False
+        self._last_guard_decision = ThermalDecision()
+
         self._scenario_buttons: Dict[str, tk.Button] = {}
         self._battery_buttons: Dict[int, tk.Button] = {}
 
-        self.admin_ok = is_admin()
         self._build_ui()
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._bind_shortcuts()
+        self._fit_window_geometry()
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close_button)
 
-        if not self.admin_ok:
-            self._log("提示: 当前未以管理员权限运行，MSI_ACPI 读写可能会失败。")
+        self.tray = SystemTrayIcon(
+            on_show=lambda: self._post_ui(self._show_from_tray),
+            on_exit=lambda: self._post_ui(self._shutdown),
+            on_scenario=lambda m: self._post_ui(lambda: self._apply_scenario(m)),
+            on_toggle_boost=lambda: self._post_ui(self._toggle_boost),
+            on_toggle_adv_fan=lambda: self._post_ui(self._toggle_advanced_fan),
+            on_battery_limit=lambda p: self._post_ui(lambda: self._apply_battery_limit(p)),
+            on_reapply=lambda: self._post_ui(lambda: self._reapply_saved_profile("托盘重应用")),
+            on_toggle_guard=lambda: self._post_ui(self._toggle_guard_from_tray),
+        )
+        self.tray.start()
+
+        self.power_watcher = PowerResumeWatcher(
+            on_resume=self._on_system_resume,
+            on_power_change=self._on_power_source_change,
+        )
+        self.power_watcher.start()
+
+        if self.demo_mode:
+            self._log("已进入模拟模式 (--demo)，所有读写操作均作用于内存仿真 EC。")
+            self._set_conn_status("模拟模式", PURPLE)
+            self._submit_cmd(self._init_connection_worker, "初始化模拟连接")
+        elif not self.admin_ok:
+            self._log("提示: 当前未以管理员权限运行，无法读写 MSI_ACPI。可点击右上角「以管理员重启」。")
             self._set_conn_status("需要管理员权限", AMBER)
         else:
             self._set_conn_status("正在连接...", AMBER)
-            threading.Thread(target=self._init_connection, daemon=True).start()
+            self._submit_cmd(self._init_connection_worker, "连接 MSI_ACPI")
 
-        self.power_watcher.start()
-        self._log("已启动 Windows 睡眠唤醒监听 (WM_POWERBROADCAST)。")
-        self.after(1500, self._schedule_poll)
+        self._log("已启动系统托盘与 Windows 睡眠/电源监听 (支持 S3 与 Modern Standby)。")
+
+        if self.start_minimized:
+            self._hide_to_tray(silent=True)
+
+        self.after(40, self._drain_ui_queue)
+        self.after(self._current_poll_ms(), self._schedule_poll)
+
+    # ------------------------------------------------------------------ UI setup
 
     def _build_ui(self) -> None:
         # Header
         header = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        header.pack(fill="x", padx=14, pady=(12, 8))
+        header.pack(fill="x", padx=12, pady=(10, 6))
 
         left = tk.Frame(header, bg=CARD)
-        left.pack(side="left", padx=14, pady=10)
+        left.pack(side="left", padx=12, pady=8)
         tk.Label(left, text="MSI Alpha 17 C7VF 控制器", bg=CARD, fg=FG, font=FONT_TITLE).pack(anchor="w")
         self.subtitle_var = tk.StringVar(value="原生 ACPI-WMI (MSI_ACPI) · 零驱动 · 正在探测 EC...")
         tk.Label(left, textvariable=self.subtitle_var, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(anchor="w")
 
         right = tk.Frame(header, bg=CARD)
-        right.pack(side="right", padx=14, pady=10)
-        self.conn_dot = tk.Label(right, text="●", bg=CARD, fg=AMBER, font=("Microsoft YaHei UI", 11))
-        self.conn_dot.pack(side="left", padx=(0, 4))
+        right.pack(side="right", padx=12, pady=8)
+
+        self.header_action_btn = tk.Button(
+            right,
+            text="",
+            font=FONT_SMALL,
+            bg=AMBER,
+            fg="#11141b",
+            relief="flat",
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        )
+        if not self.admin_ok and not self.demo_mode:
+            self.header_action_btn.configure(text="以管理员重启", command=self._elevate_self)
+            self.header_action_btn.pack(side="right", padx=(8, 0))
+
         self.conn_var = tk.StringVar(value="初始化")
-        tk.Label(right, textvariable=self.conn_var, bg=CARD, fg=FG, font=FONT_BODY).pack(side="left")
+        tk.Label(right, textvariable=self.conn_var, bg=CARD, fg=FG, font=FONT_BODY).pack(side="right")
+        self.conn_dot = tk.Label(right, text="●", bg=CARD, fg=AMBER, font=("Microsoft YaHei UI", 11))
+        self.conn_dot.pack(side="right", padx=(0, 4))
 
         # Telemetry cards row
         tele = tk.Frame(self, bg=BG)
-        tele.pack(fill="x", padx=14, pady=4)
+        tele.pack(fill="x", padx=12, pady=3)
         for i in range(4):
             tele.columnconfigure(i, weight=1, uniform="tele")
 
         self.cpu_temp_var = tk.StringVar(value="-- °C")
-        self.cpu_rpm_var = tk.StringVar(value="-- RPM")
+        self.cpu_sub_var = tk.StringVar(value="-- RPM · 占空比 --%")
         self.gpu_temp_var = tk.StringVar(value="-- °C")
-        self.gpu_rpm_var = tk.StringVar(value="-- RPM")
-        self.duty_var = tk.StringVar(value="-- %")
-        self.step_var = tk.StringVar(value="档位 --")
-        self.bat_var = tk.StringVar(value="-- %")
-        self.charge_var = tk.StringVar(value="-- mA")
+        self.gpu_sub_var = tk.StringVar(value="-- RPM · 档位 --")
+        self.bat_main_var = tk.StringVar(value="-- %")
+        self.bat_sub_var = tk.StringVar(value="上限 --% · -- mA")
+        self.mode_main_var = tk.StringVar(value="--")
+        self.mode_sub_var = tk.StringVar(value="曲线 -- · 强冷 --")
 
-        self._make_metric_card(tele, 0, "CPU 温度 / 风扇", self.cpu_temp_var, self.cpu_rpm_var, ACCENT)
-        self._make_metric_card(tele, 1, "GPU 温度 / 风扇", self.gpu_temp_var, self.gpu_rpm_var, GREEN)
-        self._make_metric_card(tele, 2, "EC 目标占空比", self.duty_var, self.step_var, AMBER)
-        self._make_metric_card(tele, 3, "电池上限 / 电流", self.bat_var, self.charge_var, "#b78bff")
+        self.cpu_val_lbl = self._make_metric_card(tele, 0, "CPU 温度 / 风扇", self.cpu_temp_var, self.cpu_sub_var, ACCENT)
+        self.gpu_val_lbl = self._make_metric_card(tele, 1, "GPU 温度 / 风扇", self.gpu_temp_var, self.gpu_sub_var, GREEN)
+        self._make_metric_card(tele, 2, "系统电量 / 电源", self.bat_main_var, self.bat_sub_var, PURPLE)
+        self.mode_val_lbl = self._make_metric_card(tele, 3, "当前硬件模式", self.mode_main_var, self.mode_sub_var, AMBER)
 
         # Scenario selector card
         scen_card = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        scen_card.pack(fill="x", padx=14, pady=6)
-        tk.Label(scen_card, text="运行场景 (Shift 模式)", bg=CARD, fg=FG, font=FONT_SECTION).pack(
-            anchor="w", padx=12, pady=(8, 4)
-        )
+        scen_card.pack(fill="x", padx=12, pady=4)
+        scen_hdr = tk.Frame(scen_card, bg=CARD)
+        scen_hdr.pack(fill="x", padx=12, pady=(7, 3))
+        tk.Label(scen_hdr, text="运行场景 (Shift 模式 · Ctrl+1~6)", bg=CARD, fg=FG, font=FONT_SECTION).pack(side="left")
+        self.scen_hint_var = tk.StringVar(value="悬停按钮查看模式说明")
+        tk.Label(scen_hdr, textvariable=self.scen_hint_var, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="right")
+
         btn_row = tk.Frame(scen_card, bg=CARD)
-        btn_row.pack(fill="x", padx=10, pady=(0, 10))
-        for i, (key, spec) in enumerate(SCENARIOS.items()):
+        btn_row.pack(fill="x", padx=10, pady=(0, 8))
+        for i, key in enumerate(SCENARIO_KEYS):
+            spec = SCENARIOS[key]
             btn_row.columnconfigure(i, weight=1, uniform="scen")
             b = tk.Button(
                 btn_row,
@@ -209,22 +649,27 @@ class Alpha17App(tk.Tk):
                 activeforeground="#ffffff",
                 relief="flat",
                 bd=0,
-                pady=8,
+                pady=7,
                 cursor="hand2",
                 command=lambda k=key: self._apply_scenario(k),
             )
-            b.grid(row=0, column=i, padx=4, sticky="ew")
+            b.grid(row=0, column=i, padx=3, sticky="ew")
+            hint = f"{spec['label']} (Ctrl+{i + 1}): {spec.get('desc', '')}"
+            b.bind("<Enter>", lambda _e, text=hint: self.scen_hint_var.set(text))
             self._scenario_buttons[key] = b
 
         # Fan control & curves card
         fan_card = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        fan_card.pack(fill="x", padx=14, pady=6)
+        fan_card.pack(fill="x", padx=12, pady=4)
 
         fan_top = tk.Frame(fan_card, bg=CARD)
-        fan_top.pack(fill="x", padx=12, pady=(8, 6))
-        tk.Label(fan_top, text="风扇控制与自定义曲线 (0~150%)", bg=CARD, fg=FG, font=FONT_SECTION).pack(
+        fan_top.pack(fill="x", padx=12, pady=(7, 4))
+        tk.Label(fan_top, text="风扇控制与自定义曲线 (0~150%，支持滚轮微调)", bg=CARD, fg=FG, font=FONT_SECTION).pack(
             side="left"
         )
+
+        self.dirty_lbl = tk.Label(fan_top, text="", bg=CARD, fg=AMBER, font=FONT_SMALL)
+        self.dirty_lbl.pack(side="left", padx=(8, 0))
 
         self.boost_btn = tk.Button(
             fan_top,
@@ -235,8 +680,8 @@ class Alpha17App(tk.Tk):
             activebackground=RED,
             activeforeground="#ffffff",
             relief="flat",
-            padx=10,
-            pady=4,
+            padx=9,
+            pady=3,
             cursor="hand2",
             command=self._toggle_boost,
         )
@@ -251,81 +696,161 @@ class Alpha17App(tk.Tk):
             activebackground=ACCENT,
             activeforeground="#ffffff",
             relief="flat",
-            padx=10,
-            pady=4,
+            padx=9,
+            pady=3,
             cursor="hand2",
             command=self._toggle_advanced_fan,
         )
         self.adv_btn.pack(side="right")
+
+        self.monotonic_var = tk.BooleanVar(value=bool(self.cfg.get("monotonic_curve", True)))
+        tk.Checkbutton(
+            fan_top,
+            text="单调递增",
+            variable=self.monotonic_var,
+            bg=CARD,
+            fg=MUTED,
+            selectcolor=CARD_ALT,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._save_prefs_cfg,
+        ).pack(side="right", padx=(0, 8))
 
         curves_row = tk.Frame(fan_card, bg=CARD)
         curves_row.pack(fill="x", padx=10, pady=2)
         curves_row.columnconfigure(0, weight=1)
         curves_row.columnconfigure(1, weight=1)
 
-        self.cpu_curve_card = FanCurveCard(curves_row, "CPU 风扇曲线", DEFAULT_CPU_TEMPS, self.cfg["cpu_curve"])
+        self.cpu_curve_card = FanCurveCard(
+            curves_row,
+            "CPU 风扇曲线",
+            DEFAULT_CPU_TEMPS,
+            self.cfg["cpu_curve"],
+            ACCENT,
+            is_monotonic_fn=lambda: bool(self.monotonic_var.get()),
+            on_change=self._refresh_dirty_badge,
+        )
         self.cpu_curve_card.grid(row=0, column=0, padx=4, sticky="ew")
 
-        self.gpu_curve_card = FanCurveCard(curves_row, "GPU 风扇曲线", DEFAULT_GPU_TEMPS, self.cfg["gpu_curve"])
+        self.gpu_curve_card = FanCurveCard(
+            curves_row,
+            "GPU 风扇曲线",
+            DEFAULT_GPU_TEMPS,
+            self.cfg["gpu_curve"],
+            GREEN,
+            is_monotonic_fn=lambda: bool(self.monotonic_var.get()),
+            on_change=self._refresh_dirty_badge,
+        )
         self.gpu_curve_card.grid(row=0, column=1, padx=4, sticky="ew")
 
         curve_actions = tk.Frame(fan_card, bg=CARD)
-        curve_actions.pack(fill="x", padx=12, pady=(6, 10))
+        curve_actions.pack(fill="x", padx=12, pady=(5, 8))
         tk.Button(
             curve_actions,
-            text="应用自定义曲线 (自动开启高级模式)",
+            text="应用自定义曲线 (Ctrl+S)",
             font=FONT_BODY,
             bg=ACCENT,
             fg="#ffffff",
             activebackground=ACCENT_HOVER,
             activeforeground="#ffffff",
             relief="flat",
-            padx=12,
-            pady=5,
+            padx=11,
+            pady=4,
             cursor="hand2",
             command=self._apply_curves,
         ).pack(side="left")
 
+        tk.Label(curve_actions, text="预设:", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(10, 4))
+        for pkey, pspec in FAN_CURVE_PRESETS.items():
+            tk.Button(
+                curve_actions,
+                text=str(pspec["label"]),
+                font=FONT_SMALL,
+                bg=CARD_ALT,
+                fg=FG,
+                activebackground=BORDER,
+                activeforeground=FG,
+                relief="flat",
+                padx=8,
+                pady=4,
+                cursor="hand2",
+                command=lambda k=pkey: self._load_curve_preset(k),
+            ).pack(side="left", padx=2)
+
         tk.Button(
             curve_actions,
-            text="从硬件读取",
-            font=FONT_BODY,
+            text="从硬件读取 (F5)",
+            font=FONT_SMALL,
             bg=CARD_ALT,
             fg=FG,
             relief="flat",
-            padx=10,
-            pady=5,
+            padx=8,
+            pady=4,
             cursor="hand2",
             command=self._read_curves_from_hw,
-        ).pack(side="left", padx=6)
+        ).pack(side="right")
 
-        tk.Button(
-            curve_actions,
-            text="恢复默认曲线",
-            font=FONT_BODY,
+        # Smart Thermal Guard status strip (3-tier overheat protection)
+        guard_bar = tk.Frame(fan_card, bg=CARD_ALT, highlightthickness=1, highlightbackground=BORDER)
+        guard_bar.pack(fill="x", padx=10, pady=(0, 8))
+
+        self.guard_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("thermal_guard_enabled", False)))
+        tk.Checkbutton(
+            guard_bar,
+            text="智能温控护盾 (细腻调速 + 防100°C死锁自动降档)",
+            variable=self.guard_enabled_var,
             bg=CARD_ALT,
             fg=FG,
+            selectcolor=CARD,
+            activebackground=CARD_ALT,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._on_toggle_guard,
+        ).pack(side="left", padx=(8, 6), pady=4)
+
+        self.guard_status_var = tk.StringVar(
+            value="护盾守护中" if self.guard_enabled_var.get() else "护盾未开启"
+        )
+        self.guard_status_lbl = tk.Label(
+            guard_bar,
+            textvariable=self.guard_status_var,
+            bg=CARD_ALT,
+            fg=GREEN if self.guard_enabled_var.get() else MUTED,
+            font=FONT_SMALL,
+        )
+        self.guard_status_lbl.pack(side="left", padx=4)
+
+        tk.Button(
+            guard_bar,
+            text="护盾参数...",
+            font=FONT_SMALL,
+            bg=CARD,
+            fg=FG,
+            activebackground=BORDER,
+            activeforeground=FG,
             relief="flat",
-            padx=10,
-            pady=5,
+            padx=8,
+            pady=2,
             cursor="hand2",
-            command=self._reset_default_curves,
-        ).pack(side="left")
+            command=self._open_guard_settings,
+        ).pack(side="right", padx=6, pady=3)
 
-        # Bottom row: battery + sleep resume protection
+        # Bottom row: battery + automation & background guard
         bottom = tk.Frame(self, bg=BG)
-        bottom.pack(fill="x", padx=14, pady=4)
-        bottom.columnconfigure(0, weight=1)
-        bottom.columnconfigure(1, weight=1)
+        bottom.pack(fill="x", padx=12, pady=3)
+        bottom.columnconfigure(0, weight=5)
+        bottom.columnconfigure(1, weight=7)
 
+        # Battery card
         bat_card = tk.Frame(bottom, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        bat_card.grid(row=0, column=0, padx=(0, 5), sticky="nsew")
+        bat_card.grid(row=0, column=0, padx=(0, 4), sticky="nsew")
         tk.Label(bat_card, text="电池充电上限 (EC[0xD7])", bg=CARD, fg=FG, font=FONT_SECTION).pack(
-            anchor="w", padx=12, pady=(8, 6)
+            anchor="w", padx=10, pady=(7, 5)
         )
         bat_btns = tk.Frame(bat_card, bg=CARD)
-        bat_btns.pack(fill="x", padx=10, pady=(0, 10))
-        for i, (pct, label) in enumerate([(60, "60% 最佳保养"), (80, "80% 平衡保养"), (100, "100% 长效使用")]):
+        bat_btns.pack(fill="x", padx=8, pady=(0, 6))
+        for i, (pct, label) in enumerate([(60, "60% 最佳"), (80, "80% 平衡"), (100, "100% 长效")]):
             bat_btns.columnconfigure(i, weight=1)
             b = tk.Button(
                 bat_btns,
@@ -334,75 +859,217 @@ class Alpha17App(tk.Tk):
                 bg=CARD_ALT,
                 fg=FG,
                 relief="flat",
-                pady=6,
+                pady=5,
                 cursor="hand2",
                 command=lambda p=pct: self._apply_battery_limit(p),
             )
-            b.grid(row=0, column=i, padx=3, sticky="ew")
+            b.grid(row=0, column=i, padx=2, sticky="ew")
             self._battery_buttons[pct] = b
 
-        wake_card = tk.Frame(bottom, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        wake_card.grid(row=0, column=1, padx=(5, 0), sticky="nsew")
-        tk.Label(wake_card, text="睡眠唤醒自动恢复", bg=CARD, fg=FG, font=FONT_SECTION).pack(
-            anchor="w", padx=12, pady=(8, 4)
+        bat_custom = tk.Frame(bat_card, bg=CARD)
+        bat_custom.pack(fill="x", padx=10, pady=(0, 8))
+        tk.Label(bat_custom, text="自定义上限 (60~100%):", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        self.custom_bat_var = tk.IntVar(value=int(self.cfg.get("battery_limit", 60)))
+        bat_spin = tk.Spinbox(
+            bat_custom,
+            from_=60,
+            to=100,
+            increment=5,
+            width=4,
+            textvariable=self.custom_bat_var,
+            bg=CARD_ALT,
+            fg=FG,
+            insertbackground=FG,
+            buttonbackground=CARD_ALT,
+            relief="flat",
         )
-        wake_row = tk.Frame(wake_card, bg=CARD)
-        wake_row.pack(fill="x", padx=12, pady=(0, 10))
+        bat_spin.pack(side="left", padx=6)
+        bat_spin.bind("<Return>", lambda _e: self._apply_custom_battery_limit())
+        tk.Button(
+            bat_custom,
+            text="设置",
+            font=FONT_SMALL,
+            bg=CARD_ALT,
+            fg=FG,
+            relief="flat",
+            padx=9,
+            pady=3,
+            cursor="hand2",
+            command=self._apply_custom_battery_limit,
+        ).pack(side="left")
 
+        # Automation / background guard card
+        auto_card = tk.Frame(bottom, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        auto_card.grid(row=0, column=1, padx=(4, 0), sticky="nsew")
+        tk.Label(auto_card, text="后台守护与自动化", bg=CARD, fg=FG, font=FONT_SECTION).pack(
+            anchor="w", padx=10, pady=(7, 3)
+        )
+
+        # Row 1: Wake recovery
+        r1 = tk.Frame(auto_card, bg=CARD)
+        r1.pack(fill="x", padx=10, pady=1)
         self.auto_wake_var = tk.BooleanVar(value=bool(self.cfg.get("auto_reapply_on_wake", True)))
         tk.Checkbutton(
-            wake_row,
-            text="唤醒后重发",
+            r1,
+            text="唤醒恢复",
             variable=self.auto_wake_var,
             bg=CARD,
             fg=FG,
             selectcolor=CARD_ALT,
             activebackground=CARD,
             activeforeground=FG,
-            font=FONT_BODY,
-            command=self._save_wake_cfg,
+            font=FONT_SMALL,
+            command=self._save_prefs_cfg,
         ).pack(side="left")
 
-        tk.Label(wake_row, text="延迟(秒):", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(8, 2))
+        tk.Label(r1, text="延迟(s):", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(6, 2))
         self.wake_delay_var = tk.IntVar(value=int(self.cfg.get("wake_delay_sec", 3)))
-        tk.Spinbox(
-            wake_row,
+        wake_spin = tk.Spinbox(
+            r1,
             from_=1,
             to=15,
             width=3,
             textvariable=self.wake_delay_var,
             bg=CARD_ALT,
             fg=FG,
+            insertbackground=FG,
             buttonbackground=CARD_ALT,
             relief="flat",
-            command=self._save_wake_cfg,
-        ).pack(side="left")
+            command=self._save_prefs_cfg,
+        )
+        wake_spin.pack(side="left")
+        wake_spin.bind("<FocusOut>", lambda _e: self._save_prefs_cfg())
+        wake_spin.bind("<Return>", lambda _e: self._save_prefs_cfg())
 
         tk.Button(
-            wake_row,
+            r1,
             text="立即重应用",
             font=FONT_SMALL,
             bg=CARD_ALT,
             fg=FG,
             relief="flat",
             padx=8,
-            pady=4,
+            pady=2,
             cursor="hand2",
-            command=self._reapply_saved_profile,
+            command=lambda: self._reapply_saved_profile("手动重应用"),
         ).pack(side="right")
+
+        # Row 2: Start / Tray / Autostart
+        r2 = tk.Frame(auto_card, bg=CARD)
+        r2.pack(fill="x", padx=10, pady=1)
+        self.apply_start_var = tk.BooleanVar(value=bool(self.cfg.get("apply_on_start", False)))
+        tk.Checkbutton(
+            r2,
+            text="启动自动应用",
+            variable=self.apply_start_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=CARD_ALT,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._save_prefs_cfg,
+        ).pack(side="left")
+
+        self.min_tray_var = tk.BooleanVar(value=bool(self.cfg.get("minimize_to_tray", True)))
+        tk.Checkbutton(
+            r2,
+            text="关闭最小化到托盘",
+            variable=self.min_tray_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=CARD_ALT,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._save_prefs_cfg,
+        ).pack(side="left", padx=(6, 0))
+
+        self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        tk.Checkbutton(
+            r2,
+            text="开机静默自启",
+            variable=self.autostart_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=CARD_ALT,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._toggle_autostart,
+        ).pack(side="left", padx=(6, 0))
+
+        # Row 3: AC / Battery auto switch
+        r3 = tk.Frame(auto_card, bg=CARD)
+        r3.pack(fill="x", padx=10, pady=(1, 7))
+        self.auto_power_var = tk.BooleanVar(value=bool(self.cfg.get("auto_switch_power", False)))
+        tk.Checkbutton(
+            r3,
+            text="插电/离电自动切换:",
+            variable=self.auto_power_var,
+            bg=CARD,
+            fg=FG,
+            selectcolor=CARD_ALT,
+            activebackground=CARD,
+            activeforeground=FG,
+            font=FONT_SMALL,
+            command=self._save_prefs_cfg,
+        ).pack(side="left")
+
+        labels = [str(SCENARIOS[k]["label"]) for k in SCENARIO_KEYS]
+        self.ac_scen_var = tk.StringVar(value=str(SCENARIOS[self.cfg["ac_scenario"]]["label"]))
+        self.bat_scen_var = tk.StringVar(value=str(SCENARIOS[self.cfg["battery_scenario"]]["label"]))
+
+        tk.Label(r3, text="插电", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(4, 2))
+        ac_opt = tk.OptionMenu(r3, self.ac_scen_var, *labels, command=lambda _v: self._save_prefs_cfg())
+        ac_opt.configure(bg=CARD_ALT, fg=FG, activebackground=BORDER, activeforeground=FG, highlightthickness=0, bd=0, font=FONT_SMALL)
+        ac_opt["menu"].configure(bg=CARD_ALT, fg=FG, font=FONT_SMALL)
+        ac_opt.pack(side="left")
+
+        tk.Label(r3, text="电池", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left", padx=(6, 2))
+        bat_opt = tk.OptionMenu(r3, self.bat_scen_var, *labels, command=lambda _v: self._save_prefs_cfg())
+        bat_opt.configure(bg=CARD_ALT, fg=FG, activebackground=BORDER, activeforeground=FG, highlightthickness=0, bd=0, font=FONT_SMALL)
+        bat_opt["menu"].configure(bg=CARD_ALT, fg=FG, font=FONT_SMALL)
+        bat_opt.pack(side="left")
 
         # Log area
         log_card = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        log_card.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+        log_card.pack(fill="both", expand=True, padx=12, pady=(4, 10))
         log_hdr = tk.Frame(log_card, bg=CARD)
-        log_hdr.pack(fill="x", padx=12, pady=(6, 2))
+        log_hdr.pack(fill="x", padx=10, pady=(5, 2))
         tk.Label(log_hdr, text="事件日志", bg=CARD, fg=MUTED, font=FONT_SMALL).pack(side="left")
+
+        tk.Button(
+            log_hdr,
+            text="清空",
+            font=FONT_SMALL,
+            bg=CARD_ALT,
+            fg=MUTED,
+            relief="flat",
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            command=self._clear_log,
+        ).pack(side="right", padx=(4, 0))
+        tk.Button(
+            log_hdr,
+            text="复制诊断",
+            font=FONT_SMALL,
+            bg=CARD_ALT,
+            fg=MUTED,
+            relief="flat",
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            command=self._copy_diagnostics,
+        ).pack(side="right", padx=(6, 0))
+
         self.raw_reg_var = tk.StringVar(value="D2=-- D3=-- D4=-- D6=-- 34=-- 98=--")
         tk.Label(log_hdr, textvariable=self.raw_reg_var, bg=CARD, fg=MUTED, font=FONT_MONO).pack(side="right")
 
         self.log_box = scrolledtext.ScrolledText(
             log_card,
-            height=5,
+            height=3,
             bg="#0e1118",
             fg="#c9d3e6",
             insertbackground=FG,
@@ -410,7 +1077,7 @@ class Alpha17App(tk.Tk):
             font=FONT_MONO,
             state="disabled",
         )
-        self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        self.log_box.pack(fill="both", expand=True, padx=8, pady=(0, 7))
 
     def _make_metric_card(
         self,
@@ -420,16 +1087,60 @@ class Alpha17App(tk.Tk):
         main_var: tk.StringVar,
         sub_var: tk.StringVar,
         accent: str,
-    ) -> None:
+    ) -> tk.Label:
         card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        card.grid(row=0, column=col, padx=4, sticky="ew")
-        bar = tk.Frame(card, bg=accent, height=2)
-        bar.pack(fill="x")
-        tk.Label(card, text=title, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(anchor="w", padx=10, pady=(6, 0))
-        tk.Label(card, textvariable=main_var, bg=CARD, fg=FG, font=FONT_VALUE).pack(anchor="w", padx=10)
-        tk.Label(card, textvariable=sub_var, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(
-            anchor="w", padx=10, pady=(0, 6)
-        )
+        card.grid(row=0, column=col, padx=3, sticky="ew")
+        tk.Frame(card, bg=accent, height=2).pack(fill="x")
+        tk.Label(card, text=title, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(anchor="w", padx=9, pady=(5, 0))
+        val_lbl = tk.Label(card, textvariable=main_var, bg=CARD, fg=FG, font=FONT_VALUE)
+        val_lbl.pack(anchor="w", padx=9)
+        tk.Label(card, textvariable=sub_var, bg=CARD, fg=MUTED, font=FONT_SMALL).pack(anchor="w", padx=9, pady=(0, 5))
+        return val_lbl
+
+    def _bind_shortcuts(self) -> None:
+        for i, key in enumerate(SCENARIO_KEYS):
+            self.bind(f"<Control-Key-{i + 1}>", lambda _e, k=key: self._apply_scenario(k))
+        self.bind("<Control-s>", lambda _e: self._apply_curves())
+        self.bind("<Control-S>", lambda _e: self._apply_curves())
+        self.bind("<Control-b>", lambda _e: self._toggle_boost())
+        self.bind("<Control-B>", lambda _e: self._toggle_boost())
+        self.bind("<F5>", lambda _e: self._read_curves_from_hw())
+
+    def _fit_window_geometry(self) -> None:
+        self.update_idletasks()
+        sw = max(800, self.winfo_screenwidth())
+        sh = max(600, self.winfo_screenheight())
+        req_w = max(860, self.winfo_reqwidth() + 16)
+        req_h = max(720, self.winfo_reqheight() + 16)
+        w = min(req_w, sw - 48)
+        h = min(req_h, sh - 80)
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 16)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(780, sw - 60), min(640, sh - 90))
+
+    # ------------------------------------------------------------------ Thread-safe UI queue
+
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        if not self._closing:
+            self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    fn()
+                except tk.TclError:
+                    return
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.after(40, self._drain_ui_queue)
 
     def _log(self, text: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -438,62 +1149,178 @@ class Alpha17App(tk.Tk):
         def append() -> None:
             self.log_box.configure(state="normal")
             self.log_box.insert("end", line)
+            line_count = int(self.log_box.index("end-1c").split(".")[0])
+            if line_count > MAX_LOG_LINES:
+                self.log_box.delete("1.0", f"{line_count - MAX_LOG_LINES + 1}.0")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
 
-        self.after(0, append)
+        self._post_ui(append)
+
+    def _clear_log(self) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", "end")
+        self.log_box.configure(state="disabled")
+
+    def _copy_diagnostics(self) -> None:
+        st = self._last_status
+        sp = self._last_sys_power
+        lines = [
+            "=== MSI Alpha 17 C7VF Controller Diagnostics ===",
+            f"Time: {datetime.now().isoformat(timespec='seconds')}",
+            f"Admin: {self.admin_ok} | Demo: {self.demo_mode}",
+            f"EC Version: {self.ec.ec_version} (Verified: {self.ec.is_ec_verified}) | WMI: {self.ec.wmi_version or '--'}",
+            f"OS Power: AC={sp.ac_online}, Battery={sp.battery_percent}%, Charging={sp.charging}",
+        ]
+        if st:
+            lines.extend(
+                [
+                    f"Telemetry: CPU={st.cpu_temp}C/{st.cpu_rpm}RPM (duty {st.cpu_duty}%), GPU={st.gpu_temp}C/{st.gpu_rpm}RPM, ACPI={st.acpi_temp}, step={st.fan_step}",
+                    f"Mode: scenario={st.scenario}, adv_fan={st.advanced_fan} (mismatch={st.fan_mode_mismatch}), boost={st.cooler_boost}, bat_limit={st.battery_limit}%",
+                    f"ThermalGuard: enabled={self.thermal_guard.settings.enabled}, state={self._last_guard_decision.state}, downshifted={self.thermal_guard.downshifted}, desired={self.thermal_guard.desired_scenario}, turbo_clamped={self._boost_limiter.is_clamped}",
+                    f"Raw Regs: D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X} 34={st.r34:02X} 98={st.r98:02X}",
+                    f"CPU Curve: {st.cpu_curve} @ {st.cpu_temps}",
+                    f"GPU Curve: {st.gpu_curve} @ {st.gpu_temps}",
+                ]
+            )
+        text = "\n".join(lines)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._log("已复制诊断信息到剪贴板。")
+
+    def _save_cfg(self) -> None:
+        if not self.demo_mode:
+            save_config(self.cfg)
 
     def _set_conn_status(self, text: str, color: str) -> None:
-        self.after(0, lambda: (self.conn_var.set(text), self.conn_dot.configure(fg=color)))
+        self._post_ui(lambda: (self.conn_var.set(text), self.conn_dot.configure(fg=color)))
 
-    def _run_bg(self, fn, label: str) -> None:
-        def task() -> None:
+    # ------------------------------------------------------------------ Serialized EC execution
+
+    def _submit_cmd(self, fn: Callable[[], None], label: str) -> None:
+        if self._closing:
+            return
+        with self._cmd_count_lock:
+            self._pending_cmds += 1
+
+        def wrapped() -> None:
             try:
                 fn()
+            except PermissionError as exc:
+                self._log(f"{label} 已拦截: {exc}")
+                self._set_conn_status("只读保护", AMBER)
             except Exception as exc:
                 self._log(f"{label} 失败: {exc}")
                 self._set_conn_status("通信异常", RED)
+            finally:
+                with self._cmd_count_lock:
+                    self._pending_cmds = max(0, self._pending_cmds - 1)
 
-        threading.Thread(target=task, daemon=True).start()
+        try:
+            self._cmd_executor.submit(wrapped)
+        except RuntimeError:
+            with self._cmd_count_lock:
+                self._pending_cmds = max(0, self._pending_cmds - 1)
 
-    def _init_connection(self) -> None:
+    def _init_connection_worker(self) -> None:
         try:
             ver = self.ec.connect()
-            self.after(0, lambda: self.subtitle_var.set(f"原生 ACPI-WMI (MSI_ACPI) · 零驱动 · EC {ver}"))
-            self._set_conn_status("已连接", GREEN)
-            self._log(f"成功连接 MSI_ACPI，EC 固件: {ver}")
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=True))
+            wmi_str = f" · WMI {self.ec.wmi_version}" if self.ec.wmi_version else ""
+            sub = f"原生 ACPI-WMI (MSI_ACPI) · 零驱动 · EC {ver}{wmi_str}"
+            self._post_ui(lambda: self.subtitle_var.set(sub))
+
+            if not self.ec.is_ec_verified and not self.demo_mode:
+                self._set_conn_status("只读保护", AMBER)
+                self._log(
+                    f"安全警告: 检测到 EC 固件 '{ver}' 并非已验证的 17KKIMS* 系列，已自动启用只读保护。"
+                )
+                self._post_ui(self._show_unlock_ec_button)
+            else:
+                self._set_conn_status("模拟模式" if self.demo_mode else "已连接", PURPLE if self.demo_mode else GREEN)
+                self._log(f"成功连接 MSI_ACPI，EC 固件: {ver}{wmi_str}")
+
+            st = self.ec.get_status(include_curves=True)
+            # First launch without config.json: mirror live hardware so wake-reapply never clobbers user settings!
+            if not self._config_existed_on_start:
+                sync_config_from_status(self.cfg, st)
+                self._save_cfg()
+                self._config_existed_on_start = True
+                self._log("首次启动：已将当前硬件状态同步并保存为初始配置。")
+
             self._curves_loaded_once = True
-            if self.cfg.get("apply_on_start"):
+            self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
+
+            if self.cfg.get("apply_on_start") and (self.ec.is_ec_verified or self.ec.allow_unverified_write):
                 self._log("启动时自动应用已保存配置...")
                 st2 = self.ec.apply_profile(self.cfg)
-                self.after(0, lambda: self._update_ui_from_status(st2, sync_curves=True))
+                self._post_ui(lambda s=st2: self._update_ui_from_status(s, sync_curves=True))
+                if self.ec.last_verify_issues:
+                    self._log("启动应用校验提示: " + "; ".join(self.ec.last_verify_issues))
         except Exception as exc:
             self._set_conn_status("连接失败", RED)
             self._log(f"连接 MSI_ACPI 失败: {exc}")
 
+    def _show_unlock_ec_button(self) -> None:
+        self.header_action_btn.configure(text="解锁写入(谨慎)", bg=RED, fg="#ffffff", command=self._unlock_unverified_ec)
+        self.header_action_btn.pack(side="right", padx=(8, 0))
+
+    def _unlock_unverified_ec(self) -> None:
+        ok = messagebox.askyesno(
+            "安全确认",
+            f"当前检测到的 EC 固件为：{self.ec.ec_version}\n\n"
+            "本工具寄存器映射仅在 MSI Alpha 17 C7VF (17KKIMS1.*) 上实测验证。\n"
+            "向不同机型的 EC 写入寄存器可能导致风扇异常或硬件保护。\n\n"
+            "确定要解除本次运行的只读保护吗？",
+            icon="warning",
+            default="no",
+        )
+        if ok:
+            self.ec.allow_unverified_write = True
+            self.header_action_btn.pack_forget()
+            self._set_conn_status("已解锁写入", AMBER)
+            self._log("用户已手动解除未验证 EC 的只读保护。")
+
+    def _current_poll_ms(self) -> int:
+        if self._guard_fast_poll and self.guard_enabled_var.get():
+            return 700
+        base = max(1000, min(10000, int(self.cfg.get("poll_interval_ms", 1500))))
+        return max(4000, base * 2) if self._hidden_to_tray else base
+
     def _schedule_poll(self) -> None:
         if self._closing:
             return
-        if self.admin_ok and not self._poll_busy:
+        with self._cmd_count_lock:
+            busy_cmds = self._pending_cmds > 0
+        if self.admin_ok and not self._poll_busy and not busy_cmds:
             self._poll_busy = True
-            threading.Thread(target=self._poll_once, daemon=True).start()
-        self.after(1500, self._schedule_poll)
+            threading.Thread(target=self._poll_once, name="EcPoll", daemon=True).start()
+        self.after(self._current_poll_ms(), self._schedule_poll)
 
     def _poll_once(self) -> None:
         try:
-            st = self.ec.get_status()
-            sync = not self._curves_loaded_once
+            need_curves = not self._curves_loaded_once
+            want_acpi = bool(self.cfg.get("thermal_guard_enabled") and self.cfg.get("guard_use_acpi_temp", True))
+            st = self.ec.get_status(include_curves=need_curves, include_acpi=want_acpi)
+            sp = get_system_power_status()
             self._curves_loaded_once = True
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=sync))
-            self._set_conn_status("已连接", GREEN)
+            self._post_ui(
+                lambda s=st, p=sp, sc=need_curves: self._update_ui_from_status(
+                    s, sync_curves=sc, sys_power=p, run_guard=True
+                )
+            )
+            if self.demo_mode:
+                self._set_conn_status("模拟模式", PURPLE)
+            elif not self.ec.is_ec_verified and not self.ec.allow_unverified_write:
+                self._set_conn_status("只读保护", AMBER)
+            else:
+                self._set_conn_status("已连接", GREEN)
         except Exception as exc:
             self._set_conn_status("重连中...", AMBER)
             try:
                 self.ec.reconnect()
-                st = self.ec.get_status()
-                self.after(0, lambda: self._update_ui_from_status(st))
+                st = self.ec.get_status(include_curves=not self._curves_loaded_once)
+                sp = get_system_power_status()
+                self._post_ui(lambda s=st, p=sp: self._update_ui_from_status(s, sys_power=p))
                 self._set_conn_status("已恢复", GREEN)
                 self._log("WMI 连接已自动重连。")
             except Exception:
@@ -501,26 +1328,56 @@ class Alpha17App(tk.Tk):
         finally:
             self._poll_busy = False
 
-    def _update_ui_from_status(self, st: EcStatus, sync_curves: bool = False) -> None:
+    # ------------------------------------------------------------------ UI update
+
+    def _update_ui_from_status(
+        self,
+        st: EcStatus,
+        *,
+        sync_curves: bool = False,
+        sys_power: Optional[SystemPowerStatus] = None,
+        run_guard: bool = False,
+    ) -> None:
+        if sys_power is not None:
+            self._last_sys_power = sys_power
+        sp = self._last_sys_power
+
+        # Telemetry cards
         self.cpu_temp_var.set(f"{st.cpu_temp} °C")
-        self.cpu_rpm_var.set(f"{st.cpu_rpm} RPM" if st.cpu_rpm > 0 else "0 RPM (停转)")
+        self.cpu_val_lbl.configure(fg=temp_color(st.cpu_temp))
+        cpu_rpm_txt = f"{st.cpu_rpm} RPM" if st.cpu_rpm > 0 else "0 RPM (停转)"
+        self.cpu_sub_var.set(f"{cpu_rpm_txt} · 占空比 {st.cpu_duty}%")
+
         self.gpu_temp_var.set(f"{st.gpu_temp} °C")
-        self.gpu_rpm_var.set(f"{st.gpu_rpm} RPM" if st.gpu_rpm > 0 else "0 RPM (停转)")
-        self.duty_var.set(f"{st.cpu_duty} %")
-        self.step_var.set(f"当前风扇档位 #{st.fan_step}")
-        self.bat_var.set(f"{st.battery_limit} %")
-        state_str = "充电中" if st.charge_state == 3 else "保持/待机"
-        self.charge_var.set(f"{st.charge_ma} mA · {state_str}")
+        self.gpu_val_lbl.configure(fg=temp_color(st.gpu_temp))
+        gpu_rpm_txt = f"{st.gpu_rpm} RPM" if st.gpu_rpm > 0 else "0 RPM (停转)"
+        self.gpu_sub_var.set(f"{gpu_rpm_txt} · 档位 #{st.fan_step}")
+
+        ac_txt = "电源" if sp.ac_online else ("电池" if sp.ac_online is False else "未知")
+        if sp.battery_percent is not None:
+            self.bat_main_var.set(f"{sp.battery_percent}% · {ac_txt}")
+        else:
+            self.bat_main_var.set(f"上限 {st.battery_limit}%")
+        self.bat_sub_var.set(f"上限 {st.battery_limit}% · {st.charge_ma} mA ({format_charge_state(st.charge_state)})")
+
+        scen_label = str(SCENARIOS.get(st.scenario, {}).get("label", st.scenario))
+        self.mode_main_var.set(scen_label)
+        if st.fan_mode_mismatch:
+            self.mode_sub_var.set("⚠ D4/34 寄存器不一致 · 建议重应用")
+            self.mode_val_lbl.configure(fg=AMBER)
+        else:
+            self.mode_val_lbl.configure(fg=FG)
+            self.mode_sub_var.set(
+                f"曲线: {'高级' if st.advanced_fan else '自动'} · 强冷: {'开' if st.cooler_boost else '关'}"
+            )
+
         self.raw_reg_var.set(
             f"D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X} 34={st.r34:02X} 98={st.r98:02X}"
         )
 
-        # Highlight scenario button
+        # Scenario buttons
         for key, btn in self._scenario_buttons.items():
-            if key == st.scenario:
-                btn.configure(bg=ACCENT, fg="#ffffff")
-            else:
-                btn.configure(bg=CARD_ALT, fg=FG)
+            btn.configure(bg=ACCENT if key == st.scenario else CARD_ALT, fg="#ffffff" if key == st.scenario else FG)
 
         # Cooler Boost toggle
         if st.cooler_boost:
@@ -536,165 +1393,457 @@ class Alpha17App(tk.Tk):
 
         # Battery limit highlight
         for pct, btn in self._battery_buttons.items():
-            if pct == st.battery_limit:
-                btn.configure(bg="#7a56d6", fg="#ffffff")
-            else:
-                btn.configure(bg=CARD_ALT, fg=FG)
+            btn.configure(bg="#7a56d6" if pct == st.battery_limit else CARD_ALT, fg="#ffffff" if pct == st.battery_limit else FG)
+
+        # Live temperature markers on curves
+        self.cpu_curve_card.set_live_temp(st.cpu_temp)
+        self.gpu_curve_card.set_live_temp(st.gpu_temp)
 
         if sync_curves:
+            self._hw_cpu_curve = list(st.cpu_curve)
+            self._hw_gpu_curve = list(st.gpu_curve)
             self.cpu_curve_card.set_curve(st.cpu_curve, st.cpu_temps)
             self.gpu_curve_card.set_curve(st.gpu_curve, st.gpu_temps)
+            self.custom_bat_var.set(st.battery_limit)
 
         self._last_status = st
+        self._refresh_dirty_badge()
+
+        # Run 3-tier Smart Thermal Guard on poll updates
+        if run_guard and self.thermal_guard.settings.enabled and (self.ec.is_ec_verified or self.ec.allow_unverified_write):
+            decision = self.thermal_guard.evaluate(
+                st,
+                base_cpu_curve=list(self.cfg.get("cpu_curve", DEFAULT_CPU_CURVE)),
+                base_gpu_curve=list(self.cfg.get("gpu_curve", DEFAULT_GPU_CURVE)),
+                acpi_temp=st.acpi_temp,
+                now=time.monotonic(),
+            )
+            self._handle_guard_decision(decision)
+
+        # Sync system tray tooltip & icon color
+        guard_state = self._last_guard_decision.state
+        if guard_state in ("emergency", "downshifted"):
+            tray_accent = RED if guard_state == "emergency" else AMBER
+        else:
+            tray_accent = RED if st.cooler_boost else (GREEN if st.advanced_fan else ACCENT)
+        guard_tag = f" | {self._last_guard_decision.summary}" if self.guard_enabled_var.get() else ""
+        tip = (
+            f"Alpha 17 C7VF · {scen_label}\n"
+            f"CPU {st.cpu_temp}°C ({st.cpu_rpm} RPM) | GPU {st.gpu_temp}°C ({st.gpu_rpm} RPM)\n"
+            f"电池上限 {st.battery_limit}%{' | 强冷开' if st.cooler_boost else ''}{guard_tag}"
+        )
+        self.tray.update_state(
+            tooltip=tip,
+            accent=tray_accent,
+            scenario=st.scenario,
+            cooler_boost=st.cooler_boost,
+            advanced_fan=st.advanced_fan,
+            battery_limit=st.battery_limit,
+            guard_enabled=bool(self.guard_enabled_var.get()),
+        )
+
+    def _refresh_guard_badge(self, decision: ThermalDecision) -> None:
+        self._last_guard_decision = decision
+        self._guard_fast_poll = decision.fast_poll
+        color_map = {
+            "off": MUTED,
+            "idle": GREEN,
+            "dynamic": ACCENT,
+            "boost": AMBER,
+            "downshifted": AMBER,
+            "emergency": RED,
+        }
+        self.guard_status_var.set(decision.summary)
+        self.guard_status_lbl.configure(fg=color_map.get(decision.state, MUTED))
+
+    def _handle_guard_decision(self, dec: ThermalDecision) -> None:
+        self._refresh_guard_badge(dec)
+        for msg in dec.logs:
+            self._log(msg)
+
+        has_hw_action = any(
+            [
+                dec.set_cooler_boost is not None,
+                dec.set_scenario is not None,
+                dec.set_curves is not None,
+                dec.restore_user_curves,
+                dec.set_turbo_clamp is not None,
+            ]
+        )
+        if not has_hw_action:
+            return
+
+        user_cpu = list(self.cfg.get("cpu_curve", DEFAULT_CPU_CURVE))
+        user_gpu = list(self.cfg.get("gpu_curve", DEFAULT_GPU_CURVE))
+        user_adv = bool(self.cfg.get("advanced_fan", False))
+
+        def work() -> None:
+            if dec.set_turbo_clamp is not None:
+                ok = self._boost_limiter.set_clamped(dec.set_turbo_clamp, cap_percent=99)
+                if not ok:
+                    self._log("警告: 修改 Windows 处理器最大状态失败（powrprof.dll 返回异常）。")
+            if dec.set_scenario is not None:
+                self.ec.set_scenario(dec.set_scenario)
+            if dec.set_cooler_boost is not None:
+                self.ec.set_cooler_boost(dec.set_cooler_boost)
+            if dec.set_curves is not None:
+                cpu_c, gpu_c = dec.set_curves
+                self.ec.set_fan_curves(cpu_c, gpu_c)
+                if dec.enable_advanced_fan:
+                    self.ec.set_fan_mode(True)
+            elif dec.restore_user_curves:
+                self.ec.set_fan_curves(user_cpu, user_gpu)
+                self.ec.set_fan_mode(user_adv)
+            time.sleep(0.12)
+            st = self.ec.get_status(include_curves=False)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s))
+
+        self._submit_cmd(work, "温控护盾调节")
+
+    def _on_toggle_guard(self) -> None:
+        enabled = bool(self.guard_enabled_var.get())
+        self.cfg["thermal_guard_enabled"] = enabled
+        self._save_cfg()
+        self.thermal_guard.update_settings(GuardSettings.from_config(self.cfg))
+        if enabled:
+            if self._last_status is not None:
+                self.thermal_guard.notify_user_scenario(self._last_status.scenario)
+            self._refresh_guard_badge(ThermalDecision(state="idle", summary="护盾守护中 (已启动)"))
+            self._log(
+                f"已开启智能温控护盾（强冷≥{self.cfg['guard_boost_cpu_temp']}°C / "
+                f"降档≥{self.cfg['guard_stepdown_cpu_temp']}°C / 紧急≥{self.cfg['guard_emergency_cpu_temp']}°C）。"
+            )
+        else:
+            dec = self.thermal_guard.reset_for_disable()
+            self._handle_guard_decision(dec)
+
+    def _toggle_guard_from_tray(self) -> None:
+        self.guard_enabled_var.set(not self.guard_enabled_var.get())
+        self._on_toggle_guard()
+
+    def _open_guard_settings(self) -> None:
+        def on_saved() -> None:
+            self._save_cfg()
+            self.thermal_guard.update_settings(GuardSettings.from_config(self.cfg))
+            self._log(
+                f"已更新温控护盾参数: 强冷≥{self.cfg['guard_boost_cpu_temp']}°C, "
+                f"降档≥{self.cfg['guard_stepdown_cpu_temp']}°C, 紧急≥{self.cfg['guard_emergency_cpu_temp']}°C。"
+            )
+
+        ThermalGuardDialog(self, self.cfg, on_saved)
+
+    def _refresh_dirty_badge(self) -> None:
+        if self._hw_cpu_curve is None or self._hw_gpu_curve is None:
+            self.dirty_lbl.configure(text="")
+            return
+        dirty = (
+            self.cpu_curve_card.get_curve() != self._hw_cpu_curve
+            or self.gpu_curve_card.get_curve() != self._hw_gpu_curve
+        )
+        self.dirty_lbl.configure(text="● 有未应用的曲线修改" if dirty else "")
+
+    # ------------------------------------------------------------------ Actions
 
     def _apply_scenario(self, mode: str) -> None:
+        if mode not in SCENARIOS:
+            return
+        self.thermal_guard.notify_user_scenario(mode)
         self.cfg["scenario"] = mode
         if mode == "silent":
             self.cfg["advanced_fan"] = False
-        save_config(self.cfg)
+        self._save_cfg()
 
         def work() -> None:
             self.ec.set_scenario(mode)
             time.sleep(0.15)
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st))
-            self._log(f"已切换场景: {SCENARIOS[mode]['label']} (D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X})")
+            st = self.ec.get_status(include_curves=False)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s))
+            self._log(
+                f"已切换场景: {SCENARIOS[mode]['label']} "
+                f"(D2={st.d2:02X} D3={st.d3:02X} D4={st.d4:02X} D6={st.d6:02X})"
+            )
 
-        self._run_bg(work, "切换场景")
+        self._submit_cmd(work, "切换场景")
 
     def _toggle_boost(self) -> None:
-        cur = getattr(self, "_last_status", None)
+        cur = self._last_status
         target = not (cur.cooler_boost if cur else bool(self.cfg.get("cooler_boost", False)))
+        self.thermal_guard.notify_user_boost(target)
         self.cfg["cooler_boost"] = target
-        save_config(self.cfg)
+        self._save_cfg()
 
         def work() -> None:
             self.ec.set_cooler_boost(target)
             time.sleep(0.15)
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st))
+            st = self.ec.get_status(include_curves=False)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s))
             self._log(f"Cooler Boost 强冷已{'开启' if target else '关闭'} (0x98={st.r98:02X})")
 
-        self._run_bg(work, "切换强冷")
+        self._submit_cmd(work, "切换强冷")
 
     def _toggle_advanced_fan(self) -> None:
-        cur = getattr(self, "_last_status", None)
+        cur = self._last_status
         target = not (cur.advanced_fan if cur else bool(self.cfg.get("advanced_fan", False)))
+        cpu_c = self.cpu_curve_card.get_curve()
+        gpu_c = self.gpu_curve_card.get_curve()
+        if target and not self._confirm_curve_safety(cpu_c, gpu_c):
+            return
         self.cfg["advanced_fan"] = target
-        save_config(self.cfg)
+        if target:
+            self.cfg["cpu_curve"] = cpu_c
+            self.cfg["gpu_curve"] = gpu_c
+        self._save_cfg()
 
         def work() -> None:
             if target:
-                self.ec.set_fan_curves(self.cpu_curve_card.get_curve(), self.gpu_curve_card.get_curve())
+                self.ec.set_fan_curves(cpu_c, gpu_c)
             self.ec.set_fan_mode(target)
             time.sleep(0.15)
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=True))
+            st = self.ec.get_status(include_curves=True)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
             self._log(f"风扇模式已切换为: {'高级自定义曲线' if target else '自动'} (D4={st.d4:02X} 34={st.r34:02X})")
 
-        self._run_bg(work, "切换风扇模式")
+        self._submit_cmd(work, "切换风扇模式")
+
+    def _confirm_curve_safety(self, cpu_c: List[int], gpu_c: List[int]) -> bool:
+        if cpu_c[5] < 30 or gpu_c[5] < 30:
+            return messagebox.askyesno(
+                "高温风扇转速过低提醒",
+                f"检测到最高温度档位转速偏低：\nCPU 85°C = {cpu_c[5]}%\nGPU 80°C = {gpu_c[5]}%\n\n"
+                "高负载时可能导致过热降频。确定仍要写入硬件吗？",
+                icon="warning",
+                default="no",
+            )
+        return True
 
     def _apply_curves(self) -> None:
         cpu_c = self.cpu_curve_card.get_curve()
         gpu_c = self.gpu_curve_card.get_curve()
+        if not self._confirm_curve_safety(cpu_c, gpu_c):
+            return
         self.cfg["cpu_curve"] = cpu_c
         self.cfg["gpu_curve"] = gpu_c
         self.cfg["advanced_fan"] = True
-        save_config(self.cfg)
+        self.thermal_guard._last_written_curves = None
+        self._save_cfg()
 
         def work() -> None:
             self.ec.set_fan_curves(cpu_c, gpu_c)
             self.ec.set_fan_mode(True)
             time.sleep(0.2)
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=True))
+            st = self.ec.get_status(include_curves=True)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
             self._log(f"已应用风扇曲线: CPU={cpu_c} GPU={gpu_c}")
 
-        self._run_bg(work, "应用风扇曲线")
+        self._submit_cmd(work, "应用风扇曲线")
 
     def _read_curves_from_hw(self) -> None:
         def work() -> None:
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=True))
+            st = self.ec.get_status(include_curves=True)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
             self._log(f"已从硬件读取曲线: CPU={st.cpu_curve} GPU={st.gpu_curve}")
 
-        self._run_bg(work, "读取风扇曲线")
+        self._submit_cmd(work, "读取风扇曲线")
 
-    def _reset_default_curves(self) -> None:
-        self.cpu_curve_card.set_curve(DEFAULT_CPU_CURVE, DEFAULT_CPU_TEMPS)
-        self.gpu_curve_card.set_curve(DEFAULT_GPU_CURVE, DEFAULT_GPU_TEMPS)
-        self.cfg["cpu_curve"] = list(DEFAULT_CPU_CURVE)
-        self.cfg["gpu_curve"] = list(DEFAULT_GPU_CURVE)
-        save_config(self.cfg)
-        self._log("界面曲线已恢复为出厂默认值（点击「应用自定义曲线」写入硬件）。")
+    def _load_curve_preset(self, preset_key: str) -> None:
+        preset = FAN_CURVE_PRESETS[preset_key]
+        self.cpu_curve_card.set_curve(list(preset["cpu"]))
+        self.gpu_curve_card.set_curve(list(preset["gpu"]))
+        self._refresh_dirty_badge()
+        self._log(f"已载入预设「{preset['label']}」（点击「应用自定义曲线」或 Ctrl+S 写入硬件）。")
 
     def _apply_battery_limit(self, pct: int) -> None:
+        pct = max(60, min(100, int(pct)))
         self.cfg["battery_limit"] = pct
-        save_config(self.cfg)
+        self.custom_bat_var.set(pct)
+        self._save_cfg()
 
         def work() -> None:
             self.ec.set_battery_limit(pct)
             time.sleep(0.15)
-            st = self.ec.get_status()
-            self.after(0, lambda: self._update_ui_from_status(st))
+            st = self.ec.get_status(include_curves=False)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s))
             self._log(f"已设置电池充电上限: {pct}% (读回 {st.battery_limit}%)")
 
-        self._run_bg(work, "设置电池上限")
+        self._submit_cmd(work, "设置电池上限")
 
-    def _save_wake_cfg(self) -> None:
+    def _apply_custom_battery_limit(self) -> None:
+        try:
+            pct = int(self.custom_bat_var.get())
+        except Exception:
+            pct = 60
+        pct = max(60, min(100, pct))
+        self.custom_bat_var.set(pct)
+        self._apply_battery_limit(pct)
+
+    def _save_prefs_cfg(self) -> None:
         self.cfg["auto_reapply_on_wake"] = bool(self.auto_wake_var.get())
         try:
-            self.cfg["wake_delay_sec"] = max(1, min(15, int(self.wake_delay_var.get())))
+            delay = max(1, min(15, int(self.wake_delay_var.get())))
         except Exception:
-            self.cfg["wake_delay_sec"] = 3
-        save_config(self.cfg)
+            delay = 3
+        self.wake_delay_var.set(delay)
+        self.cfg["wake_delay_sec"] = delay
+        self.cfg["apply_on_start"] = bool(self.apply_start_var.get())
+        self.cfg["minimize_to_tray"] = bool(self.min_tray_var.get())
+        self.cfg["monotonic_curve"] = bool(self.monotonic_var.get())
+        self.cfg["auto_switch_power"] = bool(self.auto_power_var.get())
+        self.cfg["ac_scenario"] = SCENARIO_LABEL_TO_KEY.get(self.ac_scen_var.get(), "balanced")
+        self.cfg["battery_scenario"] = SCENARIO_LABEL_TO_KEY.get(self.bat_scen_var.get(), "silent")
+        self._save_cfg()
+
+    def _toggle_autostart(self) -> None:
+        want = bool(self.autostart_var.get())
+        if not is_admin() and not self.demo_mode:
+            self.autostart_var.set(not want)
+            messagebox.showwarning("需要管理员权限", "注册/取消高权限开机自启计划任务需要管理员权限。")
+            return
+        ok, msg = set_autostart(want, self.script_path)
+        if not ok:
+            self.autostart_var.set(not want)
+            self._log(f"开机自启设置失败: {msg}")
+            messagebox.showerror("计划任务设置失败", msg)
+        else:
+            self._log(msg)
+
+    def _elevate_self(self) -> None:
+        if relaunch_as_admin(self.script_path):
+            self._shutdown()
+        else:
+            self._log("用户取消了管理员提权或提权失败。")
 
     def _reapply_saved_profile(self, reason: str = "手动重应用") -> None:
+        if not self.admin_ok:
+            self._log(f"{reason} 跳过：当前非管理员权限。")
+            return
+        snapshot = dict(self.cfg)
+
         def work() -> None:
             self._log(f"{reason}: 正在重连 MSI_ACPI 并重新下发目标配置...")
             self.ec.reconnect()
-            st = self.ec.apply_profile(self.cfg)
-            self.after(0, lambda: self._update_ui_from_status(st, sync_curves=True))
-            self._log(
-                f"{reason} 完成并校验: 场景={st.scenario} 高级风扇={st.advanced_fan} "
-                f"强冷={st.cooler_boost} 电池上限={st.battery_limit}%"
-            )
+            st = self.ec.apply_profile(snapshot)
+            self._post_ui(lambda s=st: self._update_ui_from_status(s, sync_curves=True))
+            issues = verify_profile(st, snapshot)
+            if issues:
+                self._log(f"{reason} 完成但存在校验差异: " + "; ".join(issues))
+            else:
+                self._log(
+                    f"{reason} 完成并校验通过: 场景={st.scenario} 高级风扇={st.advanced_fan} "
+                    f"强冷={st.cooler_boost} 电池上限={st.battery_limit}%"
+                )
 
-        self._run_bg(work, reason)
+        self._submit_cmd(work, reason)
+
+    # ------------------------------------------------------------------ Power & Tray events
 
     def _on_system_resume(self, wparam: int) -> None:
         kind = "自动唤醒" if wparam == PBT_APMRESUMEAUTOMATIC else "人工唤醒"
-        if not self.auto_wake_var.get():
-            self._log(f"检测到系统{kind}，但已关闭自动重应用。")
+        if not self.admin_ok:
+            self._log(f"检测到系统{kind}，但当前未以管理员身份运行，跳过恢复。")
+            return
+        if not self.cfg.get("auto_reapply_on_wake", True):
+            self._log(f"检测到系统{kind}，但已关闭唤醒自动恢复。")
             return
         delay = max(1, min(15, int(self.cfg.get("wake_delay_sec", 3))))
+        self._resume_gen += 1
+        gen = self._resume_gen
         self._log(f"检测到系统{kind}，将在 {delay} 秒后重新下发并校验 EC 状态...")
 
         def delayed() -> None:
             time.sleep(delay)
-            if not self._closing:
+            if not self._closing and gen == self._resume_gen:
                 self._reapply_saved_profile(reason=f"睡眠{kind}自动恢复")
 
-        threading.Thread(target=delayed, daemon=True).start()
+        threading.Thread(target=delayed, name="WakeDelay", daemon=True).start()
 
-    def _on_close(self) -> None:
+    def _on_power_source_change(self, ac_online: bool) -> None:
+        src = "外接电源 (AC)" if ac_online else "电池供电 (DC)"
+        self._log(f"检测到电源切换: {src}")
+        if not self.admin_ok or not self.cfg.get("auto_switch_power", False):
+            return
+        target = str(self.cfg["ac_scenario"] if ac_online else self.cfg["battery_scenario"])
+        if target in SCENARIOS:
+            self._log(f"电源联动：自动切换场景为「{SCENARIOS[target]['label']}」...")
+            self._post_ui(lambda m=target: self._apply_scenario(m))
+
+    def _hide_to_tray(self, *, silent: bool = False) -> None:
+        self._hidden_to_tray = True
+        self.withdraw()
+        if not silent and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._log("窗口已最小化至系统托盘，睡眠唤醒守护继续在后台运行（单击托盘图标恢复，右键快捷切换）。")
+
+    def _show_from_tray(self) -> None:
+        if self._closing:
+            return
+        self._hidden_to_tray = False
+        self.deiconify()
+        self.state("normal")
+        self.lift()
+        self.focus_force()
+
+    def _on_window_close_button(self) -> None:
+        if self.min_tray_var.get():
+            self._hide_to_tray()
+        else:
+            self._shutdown()
+
+    def _shutdown(self) -> None:
+        if self._closing:
+            return
         self._closing = True
         try:
+            self._boost_limiter.restore_if_needed()
+        except Exception:
+            pass
+        try:
             self.power_watcher.stop()
+        except Exception:
+            pass
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
+        try:
+            self._cmd_executor.shutdown(wait=False)
         except Exception:
             pass
         try:
             self.ec.close()
         except Exception:
             pass
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
 
-def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="MSI Alpha 17 C7VF Native ACPI-WMI Controller")
+    parser.add_argument("--minimized", action="store_true", help="静默启动到系统托盘")
+    parser.add_argument("--demo", action="store_true", help="使用内存仿真 EC 启动（便于无真机调试）")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
     enable_dpi_awareness()
-    app = Alpha17App()
-    app.mainloop()
+
+    instance_lock: Optional[SingleInstanceLock] = None
+    if not args.demo:
+        instance_lock = SingleInstanceLock()
+        if not instance_lock.acquire():
+            notify_existing_instance()
+            return 0
+
+    try:
+        app = Alpha17App(demo=args.demo, start_minimized=args.minimized)
+        app.mainloop()
+        return 0
+    finally:
+        if instance_lock is not None:
+            instance_lock.release()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
